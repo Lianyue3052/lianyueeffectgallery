@@ -4,6 +4,7 @@ import { Check, Copy, ExternalLink, Scissors, X } from 'lucide-react';
 import type { EffectItem } from '../types';
 import {
   buildYouTubeEmbedUrl,
+  fetchCleanSocialMedia,
   getPlatformLabel,
   useResolvedMediaUrl,
 } from '../lib/mediaUtils';
@@ -19,6 +20,7 @@ export function EffectModal({ item, onClose }: EffectModalProps) {
   const closeButtonRef = useRef<HTMLButtonElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const [youtubeFallback, setYoutubeFallback] = useState<string | null>(null);
+  const [lazySocialStream, setLazySocialStream] = useState<string | null>(null);
 
   const primaryEffect = item.effects[0] ?? '';
 
@@ -33,13 +35,38 @@ export function EffectModal({ item, onClose }: EffectModalProps) {
   const playableVideoSrc =
     item.media.kind === 'upload' && item.media.type === 'video'
       ? resolvedUploadSrc
-      : item.media.kind === 'embed' && item.media.directVideoUrl
-        ? item.media.directVideoUrl
+      : item.media.kind === 'embed' && item.media.platform !== 'youtube'
+        ? item.media.directVideoUrl ?? lazySocialStream
         : null;
 
   useEffect(() => {
     setYoutubeFallback(null);
+    setLazySocialStream(null);
   }, [item.id]);
+
+  // Lazily resolve direct MP4 stream for social cards lacking directVideoUrl
+  useEffect(() => {
+    if (
+      item.media.kind !== 'embed' ||
+      item.media.platform === 'youtube' ||
+      item.media.directVideoUrl
+    ) {
+      return;
+    }
+
+    let cancelled = false;
+    fetchCleanSocialMedia(item.media.platform, item.media.url).then(
+      ({ directVideoUrl }) => {
+        if (!cancelled && directVideoUrl) {
+          setLazySocialStream(directVideoUrl);
+        }
+      }
+    );
+
+    return () => {
+      cancelled = true;
+    };
+  }, [item.media]);
 
   useEffect(() => {
     const previousOverflow = document.body.style.overflow;
@@ -202,7 +229,7 @@ export function EffectModal({ item, onClose }: EffectModalProps) {
                 )}
                 loading="lazy"
                 allow="autoplay; encrypted-media; picture-in-picture; fullscreen"
-                className="h-full w-full border-0"
+                className="h-full w-full border-0 pointer-events-none scale-[1.35]"
               />
             )}
 

@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type MouseEvent,
+} from 'react';
 import {
   AnimatePresence,
   LayoutGroup,
@@ -10,6 +18,14 @@ import { Plus } from 'lucide-react';
 import Lenis from 'lenis';
 import { EFFECTS_DATA, SECTIONS } from './data.js';
 import type { EffectItem, SectionName } from './types';
+import {
+  deleteCardFromDb,
+  exportDatabaseToJson,
+  importDatabaseFromJson,
+  initAndLoadCards,
+  sanitizeCardItem,
+  saveCardToDb,
+} from './lib/db';
 import { toTitleCase } from './lib/mediaUtils';
 import { Header } from './components/Header';
 import { Hero } from './components/Hero';
@@ -19,119 +35,49 @@ import { EffectModal } from './components/EffectModal';
 import { InfoModal } from './components/InfoModal';
 import { ContextMenu, type ContextMenuTarget } from './components/ContextMenu';
 
-const STORAGE_KEY_V2 = 'edit-gallery-items-v2';
-const LEGACY_STORAGE_KEY_V1 = 'edit-gallery-user-items-v1';
-
-function sanitizeItem(raw: Partial<EffectItem> & { id: string }): EffectItem {
-  const rawMedia = raw.media as Record<string, unknown> | undefined;
-  let media = raw.media!;
-
-  if (rawMedia) {
-    const legacyTrim = rawMedia.trim as
-      | { start?: number; end?: number }
-      | undefined;
-    const startTime =
-      typeof rawMedia.startTime === 'number'
-        ? rawMedia.startTime
-        : typeof legacyTrim?.start === 'number'
-          ? legacyTrim.start
-          : undefined;
-    const endTime =
-      typeof rawMedia.endTime === 'number'
-        ? rawMedia.endTime
-        : typeof legacyTrim?.end === 'number'
-          ? legacyTrim.end
-          : undefined;
-
-    if (rawMedia.kind === 'upload') {
-      media = {
-        kind: 'upload',
-        type: rawMedia.type as 'image' | 'gif' | 'video',
-        key: String(rawMedia.key ?? ''),
-        poster: String(rawMedia.poster ?? ''),
-        ...(rawMedia.fileName ? { fileName: String(rawMedia.fileName) } : {}),
-        ...(startTime !== undefined ? { startTime } : {}),
-        ...(endTime !== undefined ? { endTime } : {}),
-      };
-    } else if (rawMedia.kind === 'embed') {
-      media = {
-        kind: 'embed',
-        platform: rawMedia.platform as 'youtube' | 'tiktok' | 'instagram',
-        url: String(rawMedia.url ?? ''),
-        embedUrl: String(rawMedia.embedUrl ?? ''),
-        poster: String(rawMedia.poster ?? ''),
-        ...(rawMedia.directVideoUrl
-          ? { directVideoUrl: String(rawMedia.directVideoUrl) }
-          : {}),
-        ...(rawMedia.coverFileName
-          ? { coverFileName: String(rawMedia.coverFileName) }
-          : {}),
-        ...(startTime !== undefined ? { startTime } : {}),
-        ...(endTime !== undefined ? { endTime } : {}),
-      };
-    }
-  }
-
-  return {
-    id: raw.id,
-    section: toTitleCase(raw.section || SECTIONS[0]),
-    title: raw.title || 'Untitled',
-    effects: Array.isArray(raw.effects) ? raw.effects : [],
-    description: raw.description || '',
-    media,
-  };
-}
-
-function loadInitialItems(): EffectItem[] {
-  try {
-    const rawV2 = window.localStorage.getItem(STORAGE_KEY_V2);
-    if (rawV2) {
-      const parsed = JSON.parse(rawV2);
-      if (Array.isArray(parsed) && parsed.length > 0) {
-        return parsed.map(sanitizeItem);
-      }
-    }
-
-    const rawV1 = window.localStorage.getItem(LEGACY_STORAGE_KEY_V1);
-    if (rawV1) {
-      const parsedV1 = JSON.parse(rawV1);
-      if (Array.isArray(parsedV1) && parsedV1.length > 0) {
-        return [...parsedV1, ...EFFECTS_DATA].map(sanitizeItem);
-      }
-    }
-  } catch {
-    // Fallback to default seeded items
-  }
-
-  return EFFECTS_DATA.map(sanitizeItem);
-}
-
 export default function App() {
   const shouldReduceMotion = useReducedMotion();
   const gridRef = useRef<HTMLElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const lenisRef = useRef<Lenis | null>(null);
+  const importInputRef = useRef<HTMLInputElement>(null);
 
-  const [items, setItems] = useState<EffectItem[]>(() => loadInitialItems());
-  const [activeSection, setActiveSection] = useState<SectionName>(
-    () => items[0]?.section ?? SECTIONS[0]
-  );
+  const [items, setItems] = useState<EffectItem[]>([]);
+  const [isDbLoaded, setIsDbLoaded] = useState(false);
+  const [activeSection, setActiveSection] = useState<SectionName>(SECTIONS[0]);
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [selectedEffect, setSelectedEffect] = useState<EffectItem | null>(null);
   const [infoModal, setInfoModal] = useState<'about' | 'submit' | null>(null);
   const [editingItem, setEditingItem] = useState<EffectItem | null>(null);
   const [contextMenu, setContextMenu] = useState<ContextMenuTarget | null>(null);
   const [isSubmitHovered, setIsSubmitHovered] = useState(false);
+  const [dbStatusMessage, setDbStatusMessage] = useState<string | null>(null);
 
   const isAnyModalOpen = Boolean(selectedEffect || infoModal);
 
+  // Hydrate gallery cards from EffectsGalleryDB (seeding starter cards only on first launch)
   useEffect(() => {
-    try {
-      window.localStorage.setItem(STORAGE_KEY_V2, JSON.stringify(items));
-    } catch {
-      // Ignore storage quota errors cleanly
-    }
-  }, [items]);
+    let cancelled = false;
+
+    initAndLoadCards(EFFECTS_DATA)
+      .then((hydrated) => {
+        if (cancelled) return;
+        setItems(hydrated);
+        if (hydrated[0]?.section) {
+          setActiveSection(hydrated[0].section);
+        }
+        setIsDbLoaded(true);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setItems(EFFECTS_DATA.map((item) => sanitizeCardItem(item)));
+        setIsDbLoaded(true);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   // Lenis buttery inertia scrolling
   useEffect(() => {
@@ -253,12 +199,14 @@ export default function App() {
     }
     setActiveSection(savedItem.section);
     setSearchQuery('');
+    void saveCardToDb(savedItem, isEditing);
   };
 
   const handleDeleteEffect = useCallback((id: string) => {
     setItems((prev) => prev.filter((item) => item.id !== id));
     setSelectedEffect((prev) => (prev?.id === id ? null : prev));
     setEditingItem((prev) => (prev?.id === id ? null : prev));
+    void deleteCardFromDb(id);
   }, []);
 
   const handleOpenCreateModal = useCallback(() => {
@@ -303,6 +251,50 @@ export default function App() {
     }, shouldReduceMotion ? 0 : 120);
   }, [shouldReduceMotion]);
 
+  const showTimedDbStatus = useCallback((message: string) => {
+    setDbStatusMessage(message);
+    window.setTimeout(() => {
+      setDbStatusMessage((current) => (current === message ? null : current));
+    }, 2400);
+  }, []);
+
+  const handleExportDatabase = async () => {
+    try {
+      const json = await exportDatabaseToJson();
+      const blob = new Blob([json], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = `effects-gallery-db-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(anchor);
+      anchor.click();
+      document.body.removeChild(anchor);
+      URL.revokeObjectURL(url);
+      showTimedDbStatus('Exported');
+    } catch {
+      showTimedDbStatus('Export failed');
+    }
+  };
+
+  const handleImportFileChange = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+
+    try {
+      const text = await file.text();
+      const importedCards = await importDatabaseFromJson(text);
+      setItems(importedCards);
+      if (importedCards[0]?.section) {
+        setActiveSection(importedCards[0].section);
+      }
+      setSearchQuery('');
+      showTimedDbStatus(`Imported ${importedCards.length} cards`);
+    } catch {
+      showTimedDbStatus('Invalid backup file');
+    }
+  };
+
   const handlePageContextMenu = (event: MouseEvent<HTMLDivElement>) => {
     if (isAnyModalOpen) return;
     const target = event.target as HTMLElement | null;
@@ -339,7 +331,7 @@ export default function App() {
     <MotionConfig reducedMotion="user">
       <div
         onContextMenu={handlePageContextMenu}
-        className="min-h-screen bg-black text-[#F2F2F2] flex flex-col pb-[88px]"
+        className="min-h-screen bg-black text-[#F2F2F2] flex flex-col"
       >
         <Header
           onScrollTop={handleScrollTop}
@@ -370,44 +362,54 @@ export default function App() {
               aria-label={`${activeSection} gallery`}
               className="w-full max-w-[1440px] mx-auto px-6 md:px-12 lg:px-16 pb-20"
             >
-              <AnimatePresence mode="wait">
-                <motion.div
-                  key={activeSection}
-                  initial={{ opacity: 0 }}
-                  animate={{ opacity: 1 }}
-                  exit={{ opacity: 0 }}
-                  transition={{ duration: shouldReduceMotion ? 0.1 : 0.16 }}
-                >
-                  {filteredItems.length > 0 ? (
-                    <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-x-6 gap-y-8">
-                      {filteredItems.map((item, idx) => (
-                        <EffectCard
-                          key={item.id}
-                          item={item}
-                          index={idx}
-                          isModalOpen={isAnyModalOpen}
-                          onSelect={setSelectedEffect}
-                          onEdit={handleStartEdit}
-                          onContextMenu={handleCardContextMenu}
-                        />
-                      ))}
-                    </div>
-                  ) : (
-                    <div className="py-24 text-center border-t border-[#1C1C1C]">
-                      <p className="text-[14px] text-[#8A8A8A]">
-                        No effects match “{searchQuery}”.
-                      </p>
-                      <button
-                        type="button"
-                        onClick={() => setSearchQuery('')}
-                        className="mt-4 text-[13px] text-[#F2F2F2] hover:opacity-80 transition-opacity cursor-pointer"
-                      >
-                        Reset search
-                      </button>
-                    </div>
-                  )}
-                </motion.div>
-              </AnimatePresence>
+              {!isDbLoaded ? (
+                <div className="py-24" />
+              ) : (
+                <AnimatePresence mode="wait">
+                  <motion.div
+                    key={activeSection}
+                    initial={{ opacity: 0 }}
+                    animate={{ opacity: 1 }}
+                    exit={{ opacity: 0 }}
+                    transition={{ duration: shouldReduceMotion ? 0.1 : 0.16 }}
+                  >
+                    {filteredItems.length > 0 ? (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-x-6 gap-y-8">
+                        {filteredItems.map((item, idx) => (
+                          <EffectCard
+                            key={item.id}
+                            item={item}
+                            index={idx}
+                            isModalOpen={isAnyModalOpen}
+                            onSelect={setSelectedEffect}
+                            onEdit={handleStartEdit}
+                            onContextMenu={handleCardContextMenu}
+                          />
+                        ))}
+                      </div>
+                    ) : items.length === 0 ? (
+                      <div className="py-24 text-center border-t border-[#1C1C1C]">
+                        <p className="text-[14px] text-[#8A8A8A]">
+                          No edits saved yet.
+                        </p>
+                      </div>
+                    ) : (
+                      <div className="py-24 text-center border-t border-[#1C1C1C]">
+                        <p className="text-[14px] text-[#8A8A8A]">
+                          No effects match “{searchQuery}”.
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => setSearchQuery('')}
+                          className="mt-4 text-[13px] text-[#F2F2F2] hover:opacity-80 transition-opacity cursor-pointer"
+                        >
+                          Reset search
+                        </button>
+                      </div>
+                    )}
+                  </motion.div>
+                </AnimatePresence>
+              )}
             </section>
 
             <AnimatePresence>
@@ -421,6 +423,43 @@ export default function App() {
             </AnimatePresence>
           </LayoutGroup>
         </main>
+
+        {/* Minimal footer with Export DB / Import DB backup control */}
+        <footer className="w-full max-w-[1440px] mx-auto px-6 md:px-12 lg:px-16 pb-10 pr-24 sm:pr-16">
+          <div className="pt-6 border-t border-[#1C1C1C] flex flex-wrap items-center justify-between gap-4 text-[12px] text-[#8A8A8A]">
+            <span>Edit Gallery</span>
+
+            <div className="flex items-center gap-4">
+              {dbStatusMessage && (
+                <span className="text-[#F2F2F2]">{dbStatusMessage}</span>
+              )}
+              <button
+                type="button"
+                onClick={() => void handleExportDatabase()}
+                className="hover:text-[#F2F2F2] transition-colors cursor-pointer"
+              >
+                Export DB
+              </button>
+              <span aria-hidden="true" className="text-[#2E2E2E]">
+                /
+              </span>
+              <button
+                type="button"
+                onClick={() => importInputRef.current?.click()}
+                className="hover:text-[#F2F2F2] transition-colors cursor-pointer"
+              >
+                Import DB
+              </button>
+              <input
+                ref={importInputRef}
+                type="file"
+                accept=".json,application/json"
+                onChange={(e) => void handleImportFileChange(e)}
+                className="sr-only"
+              />
+            </div>
+          </div>
+        </footer>
 
         {/* Fixed circular Submit button at bottom right */}
         <motion.button

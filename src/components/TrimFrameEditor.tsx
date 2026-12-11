@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
 
 interface TrimFrameEditorProps {
-  mediaKind: 'video' | 'gif' | 'image' | 'embed-thumb';
+  mediaKind: 'video' | 'gif' | 'image' | 'embed-thumb' | 'youtube';
   previewSrc: string | null;
+  youtubeEmbedUrl?: string | null;
   fallbackPosterSrc?: string | null;
   platformLabel?: string;
+  isLoadingStream?: boolean;
   startTime?: number;
   endTime?: number;
   onTrimChange: (startTime: number | undefined, endTime: number | undefined) => void;
@@ -24,8 +26,10 @@ interface TrimFrameEditorProps {
 export function TrimFrameEditor({
   mediaKind,
   previewSrc,
+  youtubeEmbedUrl,
   fallbackPosterSrc,
   platformLabel,
+  isLoadingStream = false,
   startTime,
   endTime,
   onTrimChange,
@@ -41,10 +45,25 @@ export function TrimFrameEditor({
 }: TrimFrameEditorProps) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const [imgSrc, setImgSrc] = useState<string | null>(previewSrc);
+  const [debouncedYoutubeUrl, setDebouncedYoutubeUrl] = useState<string | null>(
+    youtubeEmbedUrl ?? null
+  );
 
   useEffect(() => {
     setImgSrc(previewSrc);
   }, [previewSrc]);
+
+  // Debounce YouTube embed URL updates slightly so slider dragging stays smooth
+  useEffect(() => {
+    if (mediaKind !== 'youtube' || !youtubeEmbedUrl) {
+      setDebouncedYoutubeUrl(null);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setDebouncedYoutubeUrl(youtubeEmbedUrl);
+    }, 260);
+    return () => window.clearTimeout(timer);
+  }, [mediaKind, youtubeEmbedUrl]);
 
   const timelineMax =
     videoDuration > 0
@@ -87,7 +106,10 @@ export function TrimFrameEditor({
     video.addEventListener('timeupdate', handleTimeUpdate);
 
     if (video.readyState >= 1) {
-      if (video.currentTime < start || (end !== undefined && video.currentTime >= end)) {
+      if (
+        video.currentTime < start ||
+        (end !== undefined && video.currentTime >= end)
+      ) {
         video.currentTime = start;
       }
     }
@@ -106,14 +128,14 @@ export function TrimFrameEditor({
   const handleSliderStart = (val: number) => {
     const clamped = Math.min(val, Math.max(0, effectiveEnd - minGap));
     const rounded = Number(clamped.toFixed(2));
-    onTrimChange(
-      rounded <= 0 ? undefined : rounded,
-      endTime
-    );
+    onTrimChange(rounded <= 0 ? undefined : rounded, endTime);
   };
 
   const handleSliderEnd = (val: number) => {
-    const clamped = Math.max(val, Math.min(timelineMax, effectiveStart + minGap));
+    const clamped = Math.max(
+      val,
+      Math.min(timelineMax, effectiveStart + minGap)
+    );
     const rounded = Number(clamped.toFixed(2));
     onTrimChange(
       startTime,
@@ -123,9 +145,22 @@ export function TrimFrameEditor({
 
   return (
     <div className="rounded-[4px] border border-[#1C1C1C] bg-[#0B0B0B] p-3 space-y-3">
-      {/* Locked 4:5 centered preview without spatial zoom/pan */}
+      {/* Locked 4:5 centered preview */}
       <div className="relative aspect-[4/5] w-full max-w-[230px] mx-auto overflow-hidden rounded-[4px] border border-[#1C1C1C] bg-black">
-        {mediaKind === 'video' && previewSrc ? (
+        {isLoadingStream ? (
+          <div className="h-full w-full flex flex-col items-center justify-center p-4 text-center bg-[#0D0D0D]">
+            <span className="text-[12px] text-[#8A8A8A]">
+              Resolving {platformLabel || 'video'} stream...
+            </span>
+          </div>
+        ) : mediaKind === 'youtube' && debouncedYoutubeUrl ? (
+          <iframe
+            title="YouTube trimmed preview"
+            src={debouncedYoutubeUrl}
+            allow="autoplay; encrypted-media; picture-in-picture"
+            className="h-full w-full border-0 pointer-events-none scale-[1.35]"
+          />
+        ) : mediaKind === 'video' && previewSrc ? (
           <video
             ref={videoRef}
             src={previewSrc}
@@ -164,10 +199,10 @@ export function TrimFrameEditor({
         ) : (
           <div className="h-full w-full flex flex-col items-center justify-center p-4 text-center bg-[#0D0D0D]">
             <span className="text-[12px] text-[#8A8A8A]">
-              {platformLabel ? `${platformLabel} cover unavailable` : 'Preview'}
+              {platformLabel ? `${platformLabel} stream unavailable` : 'Preview'}
             </span>
             <span className="mt-1 text-[11px] text-[#5C5C5C]">
-              Upload a custom frame below
+              Upload a video or custom frame below
             </span>
           </div>
         )}
@@ -177,7 +212,7 @@ export function TrimFrameEditor({
       {showTrimControls && (
         <div className="space-y-2.5 pt-1 border-t border-[#1C1C1C]">
           <div className="flex items-center justify-between text-[12px]">
-            <span className="text-[#8A8A8A]">Trim duration</span>
+            <span className="text-[#8A8A8A]">Trim loop</span>
             <span className="text-[#F2F2F2] tabular-nums">
               {effectiveStart.toFixed(1)}s – {effectiveEnd.toFixed(1)}s
             </span>
@@ -236,10 +271,7 @@ export function TrimFrameEditor({
                   }
                   const num = Math.max(0, parseFloat(raw));
                   if (!Number.isNaN(num)) {
-                    onTrimChange(
-                      Math.min(num, effectiveEnd),
-                      endTime
-                    );
+                    onTrimChange(Math.min(num, effectiveEnd), endTime);
                   }
                 }}
                 placeholder="0.0"
@@ -277,37 +309,40 @@ export function TrimFrameEditor({
       )}
 
       {/* Video thumbnail frame scrubber strictly within [effectiveStart, effectiveEnd] */}
-      {canScrubFrames && mediaKind === 'video' && videoDuration > 0 && onThumbTimeChange && (
-        <div className="space-y-1.5 pt-2 border-t border-[#1C1C1C]">
-          <div className="flex items-center justify-between text-[12px]">
-            <label htmlFor="thumb-scrubber-slider" className="text-[#8A8A8A]">
-              Thumbnail frame
-            </label>
-            <div className="flex items-center gap-2">
-              {capturedThumbPreview && (
-                <img
-                  src={capturedThumbPreview}
-                  alt="Captured thumbnail frame"
-                  className="w-5 h-6 rounded-[2px] border border-[#1C1C1C] object-cover"
-                />
-              )}
-              <span className="text-[#F2F2F2] tabular-nums">
-                {Math.min(Math.max(thumbTime, effectiveStart), effectiveEnd).toFixed(1)}s
-              </span>
+      {canScrubFrames &&
+        mediaKind === 'video' &&
+        videoDuration > 0 &&
+        onThumbTimeChange && (
+          <div className="space-y-1.5 pt-2 border-t border-[#1C1C1C]">
+            <div className="flex items-center justify-between text-[12px]">
+              <label htmlFor="thumb-scrubber-slider" className="text-[#8A8A8A]">
+                Thumbnail frame
+              </label>
+              <div className="flex items-center gap-2">
+                {capturedThumbPreview && (
+                  <img
+                    src={capturedThumbPreview}
+                    alt="Captured thumbnail frame"
+                    className="w-5 h-6 rounded-[2px] border border-[#1C1C1C] object-cover"
+                  />
+                )}
+                <span className="text-[#F2F2F2] tabular-nums">
+                  {Math.min(Math.max(thumbTime, effectiveStart), effectiveEnd).toFixed(1)}s
+                </span>
+              </div>
             </div>
+            <input
+              id="thumb-scrubber-slider"
+              type="range"
+              min={effectiveStart}
+              max={Math.max(effectiveStart + 0.05, effectiveEnd)}
+              step={0.05}
+              value={Math.min(Math.max(thumbTime, effectiveStart), effectiveEnd)}
+              onChange={(e) => onThumbTimeChange(parseFloat(e.target.value))}
+              className="w-full accent-[#F2F2F2] h-1 bg-[#1C1C1C] rounded-full cursor-pointer"
+            />
           </div>
-          <input
-            id="thumb-scrubber-slider"
-            type="range"
-            min={effectiveStart}
-            max={Math.max(effectiveStart + 0.05, effectiveEnd)}
-            step={0.05}
-            value={Math.min(Math.max(thumbTime, effectiveStart), effectiveEnd)}
-            onChange={(e) => onThumbTimeChange(parseFloat(e.target.value))}
-            className="w-full accent-[#F2F2F2] h-1 bg-[#1C1C1C] rounded-full cursor-pointer"
-          />
-        </div>
-      )}
+        )}
 
       {(footerLabel || onRemove) && (
         <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-[#1C1C1C] text-[12px]">

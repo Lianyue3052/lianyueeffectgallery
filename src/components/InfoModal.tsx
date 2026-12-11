@@ -15,6 +15,7 @@ import type {
   UploadMediaType,
 } from '../types';
 import {
+  buildYouTubeEmbedUrl,
   captureGifFirstFrame,
   captureVideoFrameAt,
   classifyUploadedFile,
@@ -1180,14 +1181,34 @@ export function InfoModal({
                   {/* YouTube, TikTok, Instagram clean media preview & trim */}
                   {parsedLink?.kind === 'embed' && (
                     <TrimFrameEditor
-                      mediaKind={embedHasPlayableVideo ? 'video' : 'embed-thumb'}
+                      mediaKind={
+                        parsedLink.platform === 'youtube' && !activeCoverOverrideSrc
+                          ? 'youtube'
+                          : embedHasPlayableVideo
+                            ? 'video'
+                            : 'embed-thumb'
+                      }
                       previewSrc={
                         embedHasPlayableVideo
                           ? socialDirectVideoUrl
                           : embedPreviewThumb
                       }
+                      youtubeEmbedUrl={
+                        parsedLink.platform === 'youtube'
+                          ? buildYouTubeEmbedUrl(
+                              parsedLink.embedUrl,
+                              startTime,
+                              endTime,
+                              true
+                            )
+                          : null
+                      }
                       fallbackPosterSrc={parsedLink.fallbackPoster ?? null}
                       platformLabel={parsedLink.label}
+                      isLoadingStream={
+                        parsedLink.platform !== 'youtube' &&
+                        socialStatus === 'loading'
+                      }
                       startTime={startTime}
                       endTime={endTime}
                       onTrimChange={(nextStart, nextEnd) => {

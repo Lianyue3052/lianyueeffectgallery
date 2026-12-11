@@ -2,7 +2,11 @@ import { useEffect, useRef, useState, type MouseEvent } from 'react';
 import { motion, useReducedMotion } from 'motion/react';
 import { Scissors } from 'lucide-react';
 import type { EffectItem } from '../types';
-import { getPlatformLabel, useResolvedMediaUrl } from '../lib/mediaUtils';
+import {
+  buildYouTubeEmbedUrl,
+  fetchCleanSocialMedia,
+  useResolvedMediaUrl,
+} from '../lib/mediaUtils';
 
 interface EffectCardProps {
   item: EffectItem;
@@ -25,13 +29,13 @@ export function EffectCard({
   const cardRef = useRef<HTMLElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
 
-  const [isHovered, setIsHovered] = useState(false);
   const [isInView, setIsInView] = useState(false);
   const [hasEnteredNearView, setHasEnteredNearView] = useState(false);
-  const [isTouchViewport, setIsTouchViewport] = useState(false);
   const [videoReady, setVideoReady] = useState(false);
   const [posterError, setPosterError] = useState(false);
   const [youtubeFallback, setYoutubeFallback] = useState<string | null>(null);
+  const [lazySocialStream, setLazySocialStream] = useState<string | null>(null);
+  const [lazySocialPoster, setLazySocialPoster] = useState<string | null>(null);
 
   const primaryEffect = item.effects[0] ?? '';
 
@@ -40,7 +44,8 @@ export function EffectCard({
     item.media.poster,
     hasEnteredNearView
   );
-  const effectivePosterUrl = youtubeFallback ?? resolvedPosterUrl;
+  const effectivePosterUrl =
+    youtubeFallback ?? resolvedPosterUrl ?? lazySocialPoster;
 
   // Resolve upload/direct video or gif source lazily when near viewport
   const uploadSourceKey =
@@ -50,33 +55,55 @@ export function EffectCard({
     hasEnteredNearView
   );
 
-  // Chromeless playable video URL (uploaded video, direct video link, or Microlink direct stream)
+  // Chromeless playable video URL (uploaded video, direct video link, or TikTok/Instagram MP4 stream)
   const playableVideoSrc =
     item.media.kind === 'upload' && item.media.type === 'video'
       ? resolvedUploadSrc
-      : item.media.kind === 'embed' && item.media.directVideoUrl
-        ? item.media.directVideoUrl
+      : item.media.kind === 'embed' && item.media.platform !== 'youtube'
+        ? item.media.directVideoUrl ?? lazySocialStream
         : null;
 
   const isPlayableGif =
     item.media.kind === 'upload' && item.media.type === 'gif';
+  const isYoutube =
+    item.media.kind === 'embed' && item.media.platform === 'youtube';
 
   useEffect(() => {
     setYoutubeFallback(null);
     setPosterError(false);
     setVideoReady(false);
-  }, [item.id, item.media.poster, playableVideoSrc]);
+    setLazySocialStream(null);
+    setLazySocialPoster(null);
+  }, [item.id, item.media.poster]);
 
-  // Detect coarse pointer / non-hover devices so mobile auto-plays visible clips
+  // Lazily resolve direct MP4 stream for seeded/legacy TikTok & Instagram cards lacking directVideoUrl
   useEffect(() => {
-    const mq = window.matchMedia('(hover: none), (pointer: coarse)');
-    const update = () => setIsTouchViewport(mq.matches);
-    update();
-    mq.addEventListener('change', update);
-    return () => mq.removeEventListener('change', update);
-  }, []);
+    if (
+      !hasEnteredNearView ||
+      item.media.kind !== 'embed' ||
+      item.media.platform === 'youtube' ||
+      item.media.directVideoUrl
+    ) {
+      return;
+    }
 
-  // Observe near-viewport (for lazy loading) and active visibility (for playback)
+    let cancelled = false;
+    fetchCleanSocialMedia(item.media.platform, item.media.url).then(
+      ({ thumbnailUrl, directVideoUrl }) => {
+        if (cancelled) return;
+        if (directVideoUrl) setLazySocialStream(directVideoUrl);
+        if (thumbnailUrl && !item.media.poster) {
+          setLazySocialPoster(thumbnailUrl);
+        }
+      }
+    );
+
+    return () => {
+      cancelled = true;
+    };
+  }, [hasEnteredNearView, item.media]);
+
+  // Observe near-viewport (for lazy loading) and active visibility (for autoplay/pause)
   useEffect(() => {
     const el = cardRef.current;
     if (!el) return;
@@ -88,7 +115,7 @@ export function EffectCard({
           preloadObserver.disconnect();
         }
       },
-      { rootMargin: '180px 0px' }
+      { rootMargin: '240px 0px' }
     );
 
     const playObserver = new IntersectionObserver(
@@ -97,7 +124,7 @@ export function EffectCard({
           setIsInView(entry.isIntersecting);
         }
       },
-      { threshold: 0.35 }
+      { threshold: 0.15 }
     );
 
     preloadObserver.observe(el);
@@ -109,14 +136,9 @@ export function EffectCard({
     };
   }, []);
 
-  const shouldPlay =
-    (Boolean(playableVideoSrc) || isPlayableGif) &&
-    !isModalOpen &&
-    !shouldReduceMotion &&
-    isInView &&
-    (isTouchViewport ? true : isHovered);
+  const shouldPlay = isInView && !isModalOpen;
 
-  // Enforce Start / End trim loop and playback on hover/in-view
+  // Enforce Start / End trim loop and continuous viewport-aware playback
   useEffect(() => {
     const video = videoRef.current;
     if (!video || !playableVideoSrc) {
@@ -132,7 +154,7 @@ export function EffectCard({
         ? item.media.endTime
         : undefined;
 
-    const handleTimeUpdate = () => {
+    const enforceTrim = () => {
       if (end !== undefined && video.currentTime >= end) {
         video.currentTime = start;
       } else if (video.currentTime < start) {
@@ -140,7 +162,7 @@ export function EffectCard({
       }
     };
 
-    video.addEventListener('timeupdate', handleTimeUpdate);
+    video.addEventListener('timeupdate', enforceTrim);
 
     if (shouldPlay) {
       if (
@@ -156,7 +178,7 @@ export function EffectCard({
       const playPromise = video.play();
       if (playPromise && typeof playPromise.catch === 'function') {
         playPromise.catch(() => {
-          // Autoplay might be restricted before user gesture
+          // Autoplay might be restricted before user gesture in some browsers
         });
       }
     } else {
@@ -164,7 +186,7 @@ export function EffectCard({
     }
 
     return () => {
-      video.removeEventListener('timeupdate', handleTimeUpdate);
+      video.removeEventListener('timeupdate', enforceTrim);
     };
   }, [shouldPlay, item.media.startTime, item.media.endTime, playableVideoSrc]);
 
@@ -183,7 +205,6 @@ export function EffectCard({
 
   const handlePosterLoad = (e: React.SyntheticEvent<HTMLImageElement>) => {
     const img = e.currentTarget;
-    // YouTube maxresdefault returns a 120px placeholder when unavailable
     if (
       item.media.kind === 'embed' &&
       item.media.platform === 'youtube' &&
@@ -221,8 +242,6 @@ export function EffectCard({
       transition={{
         layout: { duration: 0.25, ease: [0.16, 1, 0.3, 1] },
       }}
-      onMouseEnter={() => setIsHovered(true)}
-      onMouseLeave={() => setIsHovered(false)}
       onContextMenu={(e) => {
         e.preventDefault();
         e.stopPropagation();
@@ -242,8 +261,16 @@ export function EffectCard({
           transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
           className="relative aspect-[4/5] w-full overflow-hidden rounded-[4px] border border-[#1C1C1C] bg-[#080808]"
         >
-          {/* Clean UI-free centered poster thumbnail (never renders raw TikTok/IG iframe) */}
-          {effectivePosterUrl && !posterError ? (
+          {/* Base fallback / animated GIF / static image */}
+          {isPlayableGif && hasEnteredNearView && resolvedUploadSrc ? (
+            <img
+              src={resolvedUploadSrc}
+              alt={`${item.title}${primaryEffect ? ` (${primaryEffect})` : ''} loop`}
+              loading="lazy"
+              referrerPolicy="no-referrer"
+              className="h-full w-full object-cover"
+            />
+          ) : effectivePosterUrl && !posterError ? (
             <img
               src={effectivePosterUrl}
               alt={`${item.title}${primaryEffect ? ` (${primaryEffect})` : ''} preview`}
@@ -262,12 +289,17 @@ export function EffectCard({
             </div>
           )}
 
-          {/* Lazy-loaded chromeless looping video (uploaded, direct, or social MP4) */}
+          {/* Continuously autoplaying chromeless HTML5 video when visible in viewport */}
           {playableVideoSrc && hasEnteredNearView && (
             <video
               ref={videoRef}
               src={playableVideoSrc}
-              poster={effectivePosterUrl && !posterError ? effectivePosterUrl : undefined}
+              poster={
+                effectivePosterUrl && !posterError
+                  ? effectivePosterUrl
+                  : undefined
+              }
+              autoPlay
               muted
               loop
               playsInline
@@ -282,37 +314,30 @@ export function EffectCard({
               }}
               onCanPlay={() => setVideoReady(true)}
               className={`absolute inset-0 h-full w-full object-cover transition-opacity duration-200 ${
-                (shouldPlay || (!effectivePosterUrl || posterError)) && videoReady
+                videoReady || !effectivePosterUrl || posterError
                   ? 'opacity-100'
                   : 'opacity-0'
               }`}
             />
           )}
 
-          {/* Lazy-loaded animated GIF on hover / in-view */}
-          {isPlayableGif &&
-            hasEnteredNearView &&
-            shouldPlay &&
-            resolvedUploadSrc && (
-              <img
-                src={resolvedUploadSrc}
-                alt={`${item.title} animated preview`}
+          {/* Chromeless scaled YouTube autoplaying loop when visible in viewport */}
+          {isYoutube &&
+            item.media.kind === 'embed' &&
+            shouldPlay && (
+              <iframe
+                title={`${item.title} YouTube loop`}
+                src={buildYouTubeEmbedUrl(
+                  item.media.embedUrl,
+                  item.media.startTime,
+                  item.media.endTime,
+                  true
+                )}
                 loading="lazy"
-                referrerPolicy="no-referrer"
-                className="absolute inset-0 h-full w-full object-cover"
+                allow="autoplay; encrypted-media; picture-in-picture"
+                className="absolute inset-0 h-full w-full border-0 pointer-events-none scale-[1.35]"
               />
             )}
-
-          {/* Subtle platform label on hover for link cards */}
-          {item.media.kind === 'embed' && (
-            <span
-              className={`pointer-events-none absolute bottom-2.5 right-2.5 rounded-[4px] border border-[#1C1C1C] bg-black/85 px-2 py-0.5 text-[11px] text-[#F2F2F2] transition-opacity duration-150 ${
-                isHovered ? 'opacity-100' : 'opacity-0'
-              }`}
-            >
-              {getPlatformLabel(item.media.platform)}
-            </span>
-          )}
         </motion.div>
       </button>
 

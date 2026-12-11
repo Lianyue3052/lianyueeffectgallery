@@ -1,37 +1,23 @@
 import { useEffect, useState } from 'react';
-import { get, set } from 'idb-keyval';
 import type { EffectItem, EmbedPlatform, UploadMediaType } from '../types';
+import {
+  getMediaBlobFromDb,
+  saveMediaBlobToDb,
+  type StoredMediaRecord,
+} from './db';
 
 export const MAX_UPLOAD_BYTES = 50 * 1024 * 1024; // 50 MB
 
-export interface StoredMediaRecord {
-  blob: Blob;
-  fileName: string;
-  mimeType: string;
-}
+export type { StoredMediaRecord };
 
 export async function saveMediaToIdb(key: string, file: File): Promise<void> {
-  const record: StoredMediaRecord = {
-    blob: file,
-    fileName: file.name,
-    mimeType: file.type,
-  };
-  await set(key, record);
+  await saveMediaBlobToDb(key, file, file.name, file.type);
 }
 
 export async function getMediaRecordFromIdb(
   key: string
 ): Promise<StoredMediaRecord | null> {
-  const value = await get<StoredMediaRecord | Blob>(key);
-  if (!value) return null;
-  if (value instanceof Blob) {
-    return {
-      blob: value,
-      fileName: key,
-      mimeType: value.type,
-    };
-  }
-  return value;
+  return getMediaBlobFromDb(key);
 }
 
 export function isIdbKey(value?: string): boolean {
@@ -336,7 +322,7 @@ export function parseMediaLink(rawUrl: string): ParsedMediaLink | null {
     };
   }
 
-  // YouTube (youtube.com/watch, youtu.be, youtube.com/shorts)
+  // YouTube (youtube.com/watch, youtu.be, youtube.com/shorts, youtube.com/embed)
   if (
     host === 'youtube.com' ||
     host === 'm.youtube.com' ||
@@ -351,6 +337,8 @@ export function parseMediaLink(rawUrl: string): ParsedMediaLink | null {
     } else if (pathname.startsWith('/shorts/')) {
       videoId = pathname.split('/')[2] ?? null;
       isShort = true;
+    } else if (pathname.startsWith('/embed/')) {
+      videoId = pathname.split('/')[2] ?? null;
     }
 
     if (videoId && /^[a-zA-Z0-9_-]{6,20}$/.test(videoId)) {
@@ -371,7 +359,8 @@ export function parseMediaLink(rawUrl: string): ParsedMediaLink | null {
   if (
     host === 'tiktok.com' ||
     host === 'm.tiktok.com' ||
-    host === 'vm.tiktok.com'
+    host === 'vm.tiktok.com' ||
+    host === 'vt.tiktok.com'
   ) {
     const match = pathname.match(/\/video\/(\d+)/);
     if (match?.[1]) {
@@ -385,7 +374,11 @@ export function parseMediaLink(rawUrl: string): ParsedMediaLink | null {
         poster: '',
       };
     }
-    if (pathname.startsWith('/t/') || host === 'vm.tiktok.com') {
+    if (
+      pathname.startsWith('/t/') ||
+      host === 'vm.tiktok.com' ||
+      host === 'vt.tiktok.com'
+    ) {
       return {
         kind: 'embed',
         platform: 'tiktok',
@@ -398,11 +391,12 @@ export function parseMediaLink(rawUrl: string): ParsedMediaLink | null {
     return null;
   }
 
-  // Instagram (instagram.com/p/CODE or instagram.com/reel/CODE)
+  // Instagram (instagram.com/p/CODE, /reel/CODE, /reels/CODE)
   if (host === 'instagram.com' || host === 'm.instagram.com') {
-    const match = pathname.match(/^\/(p|reel)\/([a-zA-Z0-9_-]+)/);
+    const match = pathname.match(/^\/(p|reel|reels)\/([a-zA-Z0-9_-]+)/);
     if (match?.[1] && match?.[2]) {
-      const kind = match[1];
+      const rawKind = match[1];
+      const kind = rawKind === 'reels' ? 'reel' : rawKind;
       const code = match[2];
       return {
         kind: 'embed',
@@ -424,9 +418,21 @@ export interface SocialMediaExtract {
   directVideoUrl: string | null;
 }
 
+function normalizeTikwmUrl(candidate?: unknown): string | null {
+  if (typeof candidate !== 'string' || !candidate.trim()) return null;
+  if (candidate.startsWith('http://') || candidate.startsWith('https://')) {
+    return candidate;
+  }
+  if (candidate.startsWith('/')) {
+    return `https://www.tikwm.com${candidate}`;
+  }
+  return null;
+}
+
 /**
- * Queries TikTok oEmbed and/or Microlink (with video=true) to obtain a clean,
- * UI-free thumbnail URL and direct MP4 stream when available.
+ * Resolves clean watermark-free direct .mp4 streams and cover thumbnails:
+ * - TikTok: tikwm.com API (`data.play`) with oEmbed/Microlink fallback
+ * - Instagram: Microlink (`video=true`) -> `data.video.url`
  */
 export async function fetchCleanSocialMedia(
   platform: EmbedPlatform,
@@ -442,7 +448,7 @@ export async function fetchCleanSocialMedia(
 
   const fetchJson = async (endpoint: string) => {
     const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), 4500);
+    const timer = window.setTimeout(() => controller.abort(), 5500);
     try {
       const res = await fetch(endpoint, { signal: controller.signal });
       if (!res.ok) return null;
@@ -455,31 +461,39 @@ export async function fetchCleanSocialMedia(
   };
 
   if (platform === 'tiktok') {
-    const [oembedData, microlinkData] = await Promise.all([
+    const [tikwmData, oembedData] = await Promise.all([
+      fetchJson(`https://www.tikwm.com/api/?url=${encoded}`),
       fetchJson(`https://www.tiktok.com/oembed?url=${encoded}`),
-      fetchJson(`https://api.microlink.io?url=${encoded}&video=true`),
     ]);
 
-    if (
-      microlinkData?.status === 'success' &&
-      microlinkData?.data?.video?.url
-    ) {
-      directVideoUrl = microlinkData.data.video.url as string;
+    directVideoUrl = normalizeTikwmUrl(tikwmData?.data?.play);
+    thumbnailUrl =
+      normalizeTikwmUrl(tikwmData?.data?.cover) ??
+      normalizeTikwmUrl(tikwmData?.data?.origin_cover);
+
+    if (!thumbnailUrl && typeof oembedData?.thumbnail_url === 'string' && oembedData.thumbnail_url) {
+      thumbnailUrl = oembedData.thumbnail_url;
     }
 
-    if (typeof oembedData?.thumbnail_url === 'string' && oembedData.thumbnail_url) {
-      thumbnailUrl = oembedData.thumbnail_url;
-    } else if (
-      microlinkData?.status === 'success' &&
-      typeof microlinkData?.data?.image?.url === 'string'
-    ) {
-      thumbnailUrl = microlinkData.data.image.url;
+    // Fallback to Microlink if tikwm didn't return a playable MP4
+    if (!directVideoUrl) {
+      const microlinkData = await fetchJson(
+        `https://api.microlink.io?url=${encoded}&video=true`
+      );
+      if (microlinkData?.status === 'success') {
+        if (typeof microlinkData?.data?.video?.url === 'string') {
+          directVideoUrl = microlinkData.data.video.url;
+        }
+        if (!thumbnailUrl && typeof microlinkData?.data?.image?.url === 'string') {
+          thumbnailUrl = microlinkData.data.image.url;
+        }
+      }
     }
 
     return { thumbnailUrl, directVideoUrl };
   }
 
-  // Instagram -> Microlink
+  // Instagram -> Microlink (`data.video.url`)
   const microlinkData = await fetchJson(
     `https://api.microlink.io?url=${encoded}&video=true`
   );
@@ -496,37 +510,48 @@ export async function fetchCleanSocialMedia(
 }
 
 /**
- * Builds YouTube chromeless embed URL with start/end trim parameters (whole seconds).
+ * Builds YouTube chromeless autoplaying loop embed URL with whole-second start/end trim parameters.
  */
 export function buildYouTubeEmbedUrl(
   baseUrl: string,
   startTime?: number,
   endTime?: number,
-  autoplay = false
+  autoplay = true
 ): string {
   try {
     const url = new URL(baseUrl);
+    const videoId = url.pathname.split('/').filter(Boolean).pop() ?? '';
+
+    url.searchParams.set('autoplay', autoplay ? '1' : '0');
+    url.searchParams.set('mute', '1');
     url.searchParams.set('controls', '0');
+    url.searchParams.set('loop', '1');
+    if (videoId) {
+      url.searchParams.set('playlist', videoId);
+    }
     url.searchParams.set('modestbranding', '1');
     url.searchParams.set('rel', '0');
     url.searchParams.set('iv_load_policy', '3');
+    url.searchParams.set('playsinline', '1');
     url.searchParams.set('disablekb', '1');
 
-    if (startTime !== undefined && startTime > 0) {
-      url.searchParams.set('start', String(Math.floor(startTime)));
-    }
-    if (endTime !== undefined && endTime > 0) {
-      url.searchParams.set('end', String(Math.floor(endTime)));
-    }
-    if (autoplay) {
-      url.searchParams.set('autoplay', '1');
-      url.searchParams.set('mute', '1');
-      const vid = url.pathname.split('/').pop();
-      if (vid) {
-        url.searchParams.set('loop', '1');
-        url.searchParams.set('playlist', vid);
+    if (startTime !== undefined && Number.isFinite(startTime) && startTime >= 0) {
+      const startSec = Math.floor(startTime);
+      if (startSec > 0) {
+        url.searchParams.set('start', String(startSec));
+      } else {
+        url.searchParams.delete('start');
       }
+    } else {
+      url.searchParams.delete('start');
     }
+
+    if (endTime !== undefined && Number.isFinite(endTime) && endTime > 0) {
+      url.searchParams.set('end', String(Math.floor(endTime)));
+    } else {
+      url.searchParams.delete('end');
+    }
+
     return url.toString();
   } catch {
     return baseUrl;
