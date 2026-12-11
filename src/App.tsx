@@ -4,7 +4,6 @@ import {
   useMemo,
   useRef,
   useState,
-  type ChangeEvent,
   type MouseEvent,
 } from 'react';
 import {
@@ -19,13 +18,16 @@ import Lenis from 'lenis';
 import { EFFECTS_DATA, SECTIONS } from './data.js';
 import type { EffectItem, SectionName } from './types';
 import {
-  deleteCardFromDb,
-  exportDatabaseToJson,
-  importDatabaseFromJson,
-  initAndLoadCards,
-  sanitizeCardItem,
-  saveCardToDb,
-} from './lib/db';
+  deleteEffectInSupabase,
+  EFFECTS_TABLE,
+  fetchEffectsFromSupabase,
+  insertEffectInSupabase,
+  isSupabaseConfigured,
+  rowToEffectItem,
+  supabase,
+  updateEffectInSupabase,
+  type SupabaseEffectRow,
+} from './lib/supabase';
 import { toTitleCase } from './lib/mediaUtils';
 import { Header } from './components/Header';
 import { Hero } from './components/Hero';
@@ -35,15 +37,23 @@ import { EffectModal } from './components/EffectModal';
 import { InfoModal } from './components/InfoModal';
 import { ContextMenu, type ContextMenuTarget } from './components/ContextMenu';
 
+function getStarterItems(): EffectItem[] {
+  return (EFFECTS_DATA as EffectItem[]).map((item) => ({
+    ...item,
+    section: toTitleCase(item.section || SECTIONS[0]),
+  }));
+}
+
 export default function App() {
   const shouldReduceMotion = useReducedMotion();
   const gridRef = useRef<HTMLElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const lenisRef = useRef<Lenis | null>(null);
-  const importInputRef = useRef<HTMLInputElement>(null);
 
-  const [items, setItems] = useState<EffectItem[]>([]);
-  const [isDbLoaded, setIsDbLoaded] = useState(false);
+  const [items, setItems] = useState<EffectItem[]>(() =>
+    isSupabaseConfigured ? [] : getStarterItems()
+  );
+  const [isInitialLoaded, setIsInitialLoaded] = useState(!isSupabaseConfigured);
   const [activeSection, setActiveSection] = useState<SectionName>(SECTIONS[0]);
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [selectedEffect, setSelectedEffect] = useState<EffectItem | null>(null);
@@ -51,31 +61,74 @@ export default function App() {
   const [editingItem, setEditingItem] = useState<EffectItem | null>(null);
   const [contextMenu, setContextMenu] = useState<ContextMenuTarget | null>(null);
   const [isSubmitHovered, setIsSubmitHovered] = useState(false);
-  const [dbStatusMessage, setDbStatusMessage] = useState<string | null>(null);
 
   const isAnyModalOpen = Boolean(selectedEffect || infoModal);
 
-  // Hydrate gallery cards from EffectsGalleryDB (seeding starter cards only on first launch)
+  // Fetch initial cards from Supabase `effects` table & subscribe to Realtime postgres_changes
   useEffect(() => {
+    if (!isSupabaseConfigured || !supabase) {
+      setItems(getStarterItems());
+      setIsInitialLoaded(true);
+      return;
+    }
+
     let cancelled = false;
 
-    initAndLoadCards(EFFECTS_DATA)
-      .then((hydrated) => {
+    fetchEffectsFromSupabase()
+      .then((rows) => {
         if (cancelled) return;
-        setItems(hydrated);
-        if (hydrated[0]?.section) {
-          setActiveSection(hydrated[0].section);
+        setItems(rows);
+        if (rows[0]?.section) {
+          setActiveSection(rows[0].section);
         }
-        setIsDbLoaded(true);
+        setIsInitialLoaded(true);
       })
       .catch(() => {
         if (cancelled) return;
-        setItems(EFFECTS_DATA.map((item) => sanitizeCardItem(item)));
-        setIsDbLoaded(true);
+        // Graceful fallback to starter cards if Supabase table is unreachable
+        setItems(getStarterItems());
+        setIsInitialLoaded(true);
       });
+
+    const channel = supabase
+      .channel('public:effects')
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: EFFECTS_TABLE },
+        (payload) => {
+          if (payload.eventType === 'INSERT' && payload.new) {
+            const incoming = rowToEffectItem(payload.new as SupabaseEffectRow);
+            setItems((prev) => [
+              incoming,
+              ...prev.filter((item) => item.id !== incoming.id),
+            ]);
+          } else if (payload.eventType === 'UPDATE' && payload.new) {
+            const updated = rowToEffectItem(payload.new as SupabaseEffectRow);
+            setItems((prev) =>
+              prev.map((item) => (item.id === updated.id ? updated : item))
+            );
+            setSelectedEffect((prev) =>
+              prev?.id === updated.id ? updated : prev
+            );
+            setEditingItem((prev) =>
+              prev?.id === updated.id ? updated : prev
+            );
+          } else if (payload.eventType === 'DELETE' && payload.old) {
+            const deletedId = (payload.old as { id?: string }).id;
+            if (!deletedId) return;
+            setItems((prev) => prev.filter((item) => item.id !== deletedId));
+            setSelectedEffect((prev) =>
+              prev?.id === deletedId ? null : prev
+            );
+            setEditingItem((prev) => (prev?.id === deletedId ? null : prev));
+          }
+        }
+      )
+      .subscribe();
 
     return () => {
       cancelled = true;
+      void supabase?.removeChannel(channel);
     };
   }, []);
 
@@ -141,7 +194,7 @@ export default function App() {
       }
     }
 
-    return ordered;
+    return ordered.length > 0 ? ordered : SECTIONS;
   }, [items]);
 
   // Keep activeSection valid if deleting or editing empties a section
@@ -189,7 +242,30 @@ export default function App() {
     }
   };
 
-  const handleSaveEffect = (savedItem: EffectItem, isEditing: boolean) => {
+  const handleSaveEffect = async (
+    savedItem: EffectItem,
+    isEditing: boolean
+  ) => {
+    if (isSupabaseConfigured) {
+      if (isEditing) {
+        const updated = await updateEffectInSupabase(savedItem);
+        setItems((prev) =>
+          prev.map((item) => (item.id === updated.id ? updated : item))
+        );
+        setActiveSection(updated.section);
+      } else {
+        const inserted = await insertEffectInSupabase(savedItem);
+        setItems((prev) => [
+          inserted,
+          ...prev.filter((item) => item.id !== inserted.id),
+        ]);
+        setActiveSection(inserted.section);
+      }
+      setSearchQuery('');
+      return;
+    }
+
+    // Local fallback when Supabase env vars are not set
     if (isEditing) {
       setItems((prev) =>
         prev.map((item) => (item.id === savedItem.id ? savedItem : item))
@@ -199,14 +275,15 @@ export default function App() {
     }
     setActiveSection(savedItem.section);
     setSearchQuery('');
-    void saveCardToDb(savedItem, isEditing);
   };
 
-  const handleDeleteEffect = useCallback((id: string) => {
+  const handleDeleteEffect = useCallback(async (id: string) => {
+    if (isSupabaseConfigured) {
+      await deleteEffectInSupabase(id);
+    }
     setItems((prev) => prev.filter((item) => item.id !== id));
     setSelectedEffect((prev) => (prev?.id === id ? null : prev));
     setEditingItem((prev) => (prev?.id === id ? null : prev));
-    void deleteCardFromDb(id);
   }, []);
 
   const handleOpenCreateModal = useCallback(() => {
@@ -251,50 +328,6 @@ export default function App() {
     }, shouldReduceMotion ? 0 : 120);
   }, [shouldReduceMotion]);
 
-  const showTimedDbStatus = useCallback((message: string) => {
-    setDbStatusMessage(message);
-    window.setTimeout(() => {
-      setDbStatusMessage((current) => (current === message ? null : current));
-    }, 2400);
-  }, []);
-
-  const handleExportDatabase = async () => {
-    try {
-      const json = await exportDatabaseToJson();
-      const blob = new Blob([json], { type: 'application/json' });
-      const url = URL.createObjectURL(blob);
-      const anchor = document.createElement('a');
-      anchor.href = url;
-      anchor.download = `effects-gallery-db-${new Date().toISOString().slice(0, 10)}.json`;
-      document.body.appendChild(anchor);
-      anchor.click();
-      document.body.removeChild(anchor);
-      URL.revokeObjectURL(url);
-      showTimedDbStatus('Exported');
-    } catch {
-      showTimedDbStatus('Export failed');
-    }
-  };
-
-  const handleImportFileChange = async (event: ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0];
-    event.target.value = '';
-    if (!file) return;
-
-    try {
-      const text = await file.text();
-      const importedCards = await importDatabaseFromJson(text);
-      setItems(importedCards);
-      if (importedCards[0]?.section) {
-        setActiveSection(importedCards[0].section);
-      }
-      setSearchQuery('');
-      showTimedDbStatus(`Imported ${importedCards.length} cards`);
-    } catch {
-      showTimedDbStatus('Invalid backup file');
-    }
-  };
-
   const handlePageContextMenu = (event: MouseEvent<HTMLDivElement>) => {
     if (isAnyModalOpen) return;
     const target = event.target as HTMLElement | null;
@@ -331,7 +364,7 @@ export default function App() {
     <MotionConfig reducedMotion="user">
       <div
         onContextMenu={handlePageContextMenu}
-        className="min-h-screen bg-black text-[#F2F2F2] flex flex-col"
+        className="min-h-screen bg-black text-[#F2F2F2] flex flex-col pb-[88px]"
       >
         <Header
           onScrollTop={handleScrollTop}
@@ -362,7 +395,7 @@ export default function App() {
               aria-label={`${activeSection} gallery`}
               className="w-full max-w-[1440px] mx-auto px-6 md:px-12 lg:px-16 pb-20"
             >
-              {!isDbLoaded ? (
+              {!isInitialLoaded ? (
                 <div className="py-24" />
               ) : (
                 <AnimatePresence mode="wait">
@@ -390,7 +423,7 @@ export default function App() {
                     ) : items.length === 0 ? (
                       <div className="py-24 text-center border-t border-[#1C1C1C]">
                         <p className="text-[14px] text-[#8A8A8A]">
-                          No edits saved yet.
+                          No edits submitted yet.
                         </p>
                       </div>
                     ) : (
@@ -423,43 +456,6 @@ export default function App() {
             </AnimatePresence>
           </LayoutGroup>
         </main>
-
-        {/* Minimal footer with Export DB / Import DB backup control */}
-        <footer className="w-full max-w-[1440px] mx-auto px-6 md:px-12 lg:px-16 pb-10 pr-24 sm:pr-16">
-          <div className="pt-6 border-t border-[#1C1C1C] flex flex-wrap items-center justify-between gap-4 text-[12px] text-[#8A8A8A]">
-            <span>Edit Gallery</span>
-
-            <div className="flex items-center gap-4">
-              {dbStatusMessage && (
-                <span className="text-[#F2F2F2]">{dbStatusMessage}</span>
-              )}
-              <button
-                type="button"
-                onClick={() => void handleExportDatabase()}
-                className="hover:text-[#F2F2F2] transition-colors cursor-pointer"
-              >
-                Export DB
-              </button>
-              <span aria-hidden="true" className="text-[#2E2E2E]">
-                /
-              </span>
-              <button
-                type="button"
-                onClick={() => importInputRef.current?.click()}
-                className="hover:text-[#F2F2F2] transition-colors cursor-pointer"
-              >
-                Import DB
-              </button>
-              <input
-                ref={importInputRef}
-                type="file"
-                accept=".json,application/json"
-                onChange={(e) => void handleImportFileChange(e)}
-                className="sr-only"
-              />
-            </div>
-          </div>
-        </footer>
 
         {/* Fixed circular Submit button at bottom right */}
         <motion.button
@@ -508,7 +504,9 @@ export default function App() {
               onEditCard={handleStartEdit}
               onCopyCardEffects={handleCopyCardEffects}
               onPreviewCard={setSelectedEffect}
-              onDeleteCard={handleDeleteEffect}
+              onDeleteCard={(id) => {
+                void handleDeleteEffect(id);
+              }}
               onSubmitEdit={handleOpenCreateModal}
               onFocusSearch={handleFocusSearch}
               onBackToTop={handleScrollTop}

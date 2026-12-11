@@ -33,4 +33,5 @@ export interface EffectItem {
   effects: string[];
   description: string;
   media: EffectMedia;
+  createdAt?: string;
 }

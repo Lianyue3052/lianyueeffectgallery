@@ -1,76 +1,17 @@
-import { useEffect, useState } from 'react';
 import type { EffectItem, EmbedPlatform, UploadMediaType } from '../types';
-import {
-  getMediaBlobFromDb,
-  saveMediaBlobToDb,
-  type StoredMediaRecord,
-} from './db';
 
 export const MAX_UPLOAD_BYTES = 50 * 1024 * 1024; // 50 MB
 
-export type { StoredMediaRecord };
-
-export async function saveMediaToIdb(key: string, file: File): Promise<void> {
-  await saveMediaBlobToDb(key, file, file.name, file.type);
-}
-
-export async function getMediaRecordFromIdb(
-  key: string
-): Promise<StoredMediaRecord | null> {
-  return getMediaBlobFromDb(key);
-}
-
-export function isIdbKey(value?: string): boolean {
-  return Boolean(value && value.startsWith('idb:'));
-}
-
 /**
- * Resolves either a static path ("/media/..."), external URL, data URL,
- * or IndexedDB key ("idb:...") into a displayable URL, revoking created
- * object URLs on cleanup.
+ * Returns a displayable media URL when enabled (static paths, Supabase public URLs,
+ * external URLs, or blob/data URLs).
  */
 export function useResolvedMediaUrl(
   source?: string,
   enabled = true
 ): string | null {
-  const [resolvedUrl, setResolvedUrl] = useState<string | null>(() => {
-    if (!source || isIdbKey(source)) return null;
-    return source;
-  });
-
-  useEffect(() => {
-    if (!enabled || !source) {
-      setResolvedUrl(null);
-      return;
-    }
-
-    if (!isIdbKey(source)) {
-      setResolvedUrl(source);
-      return;
-    }
-
-    let cancelled = false;
-    let createdObjectUrl: string | null = null;
-
-    getMediaRecordFromIdb(source)
-      .then((record) => {
-        if (cancelled || !record) return;
-        createdObjectUrl = URL.createObjectURL(record.blob);
-        setResolvedUrl(createdObjectUrl);
-      })
-      .catch(() => {
-        if (!cancelled) setResolvedUrl(null);
-      });
-
-    return () => {
-      cancelled = true;
-      if (createdObjectUrl) {
-        URL.revokeObjectURL(createdObjectUrl);
-      }
-    };
-  }, [source, enabled]);
-
-  return resolvedUrl;
+  if (!enabled || !source) return null;
+  return source;
 }
 
 export function classifyUploadedFile(file: File): UploadMediaType | null {
@@ -599,11 +540,9 @@ export function formatItemsForJsonExport(items: EffectItem[]): string {
           kind: 'upload',
           type: item.media.type,
           key: fileName,
-          poster:
-            isIdbKey(item.media.poster) ||
-            item.media.poster.startsWith('data:')
-              ? fileName
-              : item.media.poster,
+          poster: item.media.poster.startsWith('data:')
+            ? fileName
+            : item.media.poster,
           ...(item.media.startTime !== undefined
             ? { startTime: item.media.startTime }
             : {}),
@@ -614,10 +553,9 @@ export function formatItemsForJsonExport(items: EffectItem[]): string {
       };
     }
 
-    const posterValue =
-      isIdbKey(item.media.poster) || item.media.poster.startsWith('data:')
-        ? item.media.coverFileName || item.media.poster.replace(/^idb:/, '')
-        : item.media.poster;
+    const posterValue = item.media.poster.startsWith('data:')
+      ? item.media.coverFileName || ''
+      : item.media.poster;
 
     return {
       id: item.id,

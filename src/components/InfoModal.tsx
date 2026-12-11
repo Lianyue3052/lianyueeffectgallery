@@ -25,11 +25,14 @@ import {
   MAX_UPLOAD_BYTES,
   parseMediaLink,
   probeVideoDuration,
-  saveMediaToIdb,
   toLiveTitleCase,
   toTitleCase,
   useResolvedMediaUrl,
 } from '../lib/mediaUtils';
+import {
+  isSupabaseConfigured,
+  uploadMediaToSupabaseStorage,
+} from '../lib/supabase';
 import { TrimFrameEditor } from './TrimFrameEditor';
 
 interface InfoModalProps {
@@ -37,8 +40,8 @@ interface InfoModalProps {
   defaultSection: SectionName;
   editingItem?: EffectItem | null;
   allItems: EffectItem[];
-  onSaveEffect: (item: EffectItem, isEditing: boolean) => void;
-  onDeleteEffect?: (id: string) => void;
+  onSaveEffect: (item: EffectItem, isEditing: boolean) => Promise<void> | void;
+  onDeleteEffect?: (id: string) => Promise<void> | void;
   onClose: () => void;
 }
 
@@ -663,7 +666,11 @@ export function InfoModal({
     setIsSubmitting(true);
 
     try {
-      const id = editingItem?.id ?? `edit-${Date.now()}`;
+      const id =
+        editingItem?.id ??
+        (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `edit-${Date.now()}`);
 
       if (mediaMode === 'upload') {
         if (!uploadFile && existingUploadMedia) {
@@ -680,7 +687,7 @@ export function InfoModal({
               endTime: normalizeEnd,
             },
           };
-          onSaveEffect(updatedItem, isEditing);
+          await onSaveEffect(updatedItem, isEditing);
           onClose();
           return;
         }
@@ -691,13 +698,14 @@ export function InfoModal({
           return;
         }
 
-        const key = `idb:${id}-${Date.now()}-${uploadFile.name}`;
-        await saveMediaToIdb(key, uploadFile);
+        const mediaUrl = isSupabaseConfigured
+          ? await uploadMediaToSupabaseStorage(uploadFile)
+          : URL.createObjectURL(uploadFile);
 
-        let poster = key;
-        if (uploadType === 'video' || uploadType === 'gif') {
-          poster = uploadPosterDataUrl || key;
-        }
+        const poster =
+          uploadType === 'video' || uploadType === 'gif'
+            ? uploadPosterDataUrl || mediaUrl
+            : mediaUrl;
 
         const savedItem: EffectItem = {
           id,
@@ -708,7 +716,7 @@ export function InfoModal({
           media: {
             kind: 'upload',
             type: uploadType,
-            key,
+            key: mediaUrl,
             poster,
             fileName: uploadFile.name,
             startTime: normalizeStart,
@@ -716,7 +724,7 @@ export function InfoModal({
           },
         };
 
-        onSaveEffect(savedItem, isEditing);
+        await onSaveEffect(savedItem, isEditing);
         onClose();
         return;
       }
@@ -735,10 +743,8 @@ export function InfoModal({
         if (coverFile) {
           if (coverDataUrl) {
             posterValue = coverDataUrl;
-          } else {
-            const coverKey = `idb:${id}-cover-${Date.now()}-${coverFile.name}`;
-            await saveMediaToIdb(coverKey, coverFile);
-            posterValue = coverKey;
+          } else if (isSupabaseConfigured) {
+            posterValue = await uploadMediaToSupabaseStorage(coverFile);
           }
         }
 
@@ -759,7 +765,7 @@ export function InfoModal({
           },
         };
 
-        onSaveEffect(savedItem, isEditing);
+        await onSaveEffect(savedItem, isEditing);
         onClose();
         return;
       }
@@ -771,10 +777,8 @@ export function InfoModal({
       if (coverFile) {
         if (coverDataUrl) {
           posterUrl = coverDataUrl;
-        } else {
-          const coverKey = `idb:${id}-cover-${Date.now()}-${coverFile.name}`;
-          await saveMediaToIdb(coverKey, coverFile);
-          posterUrl = coverKey;
+        } else if (isSupabaseConfigured) {
+          posterUrl = await uploadMediaToSupabaseStorage(coverFile);
         }
         coverFileName = coverFile.name;
       } else if (existingCoverPoster) {
@@ -807,10 +811,14 @@ export function InfoModal({
         },
       };
 
-      onSaveEffect(savedItem, isEditing);
+      await onSaveEffect(savedItem, isEditing);
       onClose();
-    } catch {
-      setFormError('Could not save media locally. Please try again.');
+    } catch (err) {
+      setFormError(
+        err instanceof Error
+          ? err.message
+          : 'Could not save effect. Please try again.'
+      );
       setIsSubmitting(false);
     }
   };
@@ -1319,13 +1327,23 @@ export function InfoModal({
                 <div className="pt-2 border-t border-[#1C1C1C] flex justify-end">
                   <button
                     type="button"
-                    onClick={() => {
+                    onClick={async () => {
                       if (!confirmingDelete) {
                         setConfirmingDelete(true);
                         return;
                       }
-                      onDeleteEffect(editingItem.id);
-                      onClose();
+                      setIsSubmitting(true);
+                      try {
+                        await onDeleteEffect(editingItem.id);
+                        onClose();
+                      } catch (err) {
+                        setFormError(
+                          err instanceof Error
+                            ? err.message
+                            : 'Could not delete effect.'
+                        );
+                        setIsSubmitting(false);
+                      }
                     }}
                     className={`h-8 px-3 rounded-[4px] text-[12px] transition-colors cursor-pointer ${
                       confirmingDelete
