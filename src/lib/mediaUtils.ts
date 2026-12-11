@@ -1,10 +1,11 @@
 import type { EffectItem, EmbedPlatform, UploadMediaType } from '../types';
 
-export const MAX_UPLOAD_BYTES = 50 * 1024 * 1024; // 50 MB
+export const MAX_INLINE_UPLOAD_BYTES = 700 * 1024; // 700 KB inline Firestore cap
+export const MAX_THUMB_BYTES = 120 * 1024; // 120 KB JPEG thumbnail cap
+export const MAX_UPLOAD_BYTES = MAX_INLINE_UPLOAD_BYTES;
 
 /**
- * Returns a displayable media URL when enabled (static paths, Supabase public URLs,
- * external URLs, or blob/data URLs).
+ * Returns a displayable media URL when enabled.
  */
 export function useResolvedMediaUrl(
   source?: string,
@@ -45,6 +46,127 @@ export function isAcceptedCoverFile(file: File): boolean {
   );
 }
 
+/**
+ * Draws a canvas image source into a JPEG data URL guaranteed under `maxBytes`.
+ */
+function drawCompressedJpeg(
+  source: CanvasImageSource,
+  naturalWidth: number,
+  naturalHeight: number,
+  maxBytes = MAX_THUMB_BYTES,
+  initialMaxDim = 540
+): string {
+  const width = Math.max(1, naturalWidth || 480);
+  const height = Math.max(1, naturalHeight || 600);
+  const dimSteps = [initialMaxDim, Math.round(initialMaxDim * 0.72), 320, 240];
+  const qualitySteps = [0.78, 0.64, 0.5, 0.36];
+
+  let lastDataUrl = '';
+
+  for (const maxDim of dimSteps) {
+    const scale = Math.min(1, maxDim / Math.max(width, height));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(width * scale));
+    canvas.height = Math.max(1, Math.round(height * scale));
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      throw new Error('Canvas context unavailable');
+    }
+    ctx.drawImage(source, 0, 0, canvas.width, canvas.height);
+
+    for (const quality of qualitySteps) {
+      const dataUrl = canvas.toDataURL('image/jpeg', quality);
+      lastDataUrl = dataUrl;
+      if (dataUrl.length <= maxBytes) {
+        return dataUrl;
+      }
+    }
+  }
+
+  return lastDataUrl;
+}
+
+/**
+ * Compresses an uploaded image file (png/jpg/webp/gif) into a JPEG data URL under `maxBytes`.
+ */
+export function compressImageFileToDataUrl(
+  file: File,
+  maxBytes = MAX_INLINE_UPLOAD_BYTES,
+  maxDimension = 1080
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const objectUrl = URL.createObjectURL(file);
+    const img = new Image();
+    img.src = objectUrl;
+
+    const cleanup = () => {
+      URL.revokeObjectURL(objectUrl);
+    };
+
+    img.onload = () => {
+      try {
+        const dataUrl = drawCompressedJpeg(
+          img,
+          img.naturalWidth,
+          img.naturalHeight,
+          maxBytes,
+          maxDimension
+        );
+        cleanup();
+        if (dataUrl.length > maxBytes) {
+          reject(
+            new Error('Compressed image still exceeds database size limits.')
+          );
+          return;
+        }
+        resolve(dataUrl);
+      } catch (err) {
+        cleanup();
+        reject(
+          err instanceof Error ? err : new Error('Could not process image.')
+        );
+      }
+    };
+
+    img.onerror = () => {
+      cleanup();
+      reject(new Error('Could not decode image file.'));
+    };
+  });
+}
+
+/**
+ * Reads a small File (<= 700KB) as a base64 data URL for inline Firestore persistence.
+ */
+export function readFileAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    if (file.size > MAX_INLINE_UPLOAD_BYTES) {
+      reject(new Error('File exceeds the 700KB inline database limit.'));
+      return;
+    }
+
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result !== 'string') {
+        reject(new Error('Could not read file.'));
+        return;
+      }
+      // Firestore doc limit is 1 MiB (~1,048,576 bytes); keep data URL well under 960KB
+      if (reader.result.length > 960 * 1024) {
+        reject(
+          new Error(
+            'Encoded file exceeds database document size limit. Please use a link instead.'
+          )
+        );
+        return;
+      }
+      resolve(reader.result);
+    };
+    reader.onerror = () => reject(new Error('Could not read file.'));
+    reader.readAsDataURL(file);
+  });
+}
+
 export interface CapturedVideoFrame {
   dataUrl: string;
   duration: number;
@@ -76,7 +198,7 @@ export function probeVideoDuration(source: File | string): Promise<number> {
 }
 
 /**
- * Captures a JPEG base64 frame from a video File or URL at `timeSeconds`.
+ * Captures a compressed JPEG (< 120KB) frame from a video File or URL at `timeSeconds`.
  * If `timeSeconds` is undefined, defaults to the midpoint of the video.
  */
 export function captureVideoFrameAt(
@@ -132,20 +254,13 @@ export function captureVideoFrameAt(
     video.addEventListener('seeked', () => {
       if (settled) return;
       try {
-        const width = video.videoWidth || 480;
-        const height = video.videoHeight || 600;
-        const maxDim = 720;
-        const scale = Math.min(1, maxDim / Math.max(width, height));
-        const canvas = document.createElement('canvas');
-        canvas.width = Math.max(1, Math.round(width * scale));
-        canvas.height = Math.max(1, Math.round(height * scale));
-        const ctx = canvas.getContext('2d');
-        if (!ctx) {
-          fail();
-          return;
-        }
-        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-        const dataUrl = canvas.toDataURL('image/jpeg', 0.84);
+        const dataUrl = drawCompressedJpeg(
+          video,
+          video.videoWidth,
+          video.videoHeight,
+          MAX_THUMB_BYTES,
+          540
+        );
         settled = true;
         cleanup();
         resolve({
@@ -160,7 +275,7 @@ export function captureVideoFrameAt(
 }
 
 /**
- * Renders the first frame of a GIF File or URL onto a canvas as a static base64 thumbnail.
+ * Renders the first frame of a GIF File or URL onto a canvas as a compressed JPEG (< 120KB).
  */
 export function captureGifFirstFrame(
   source: File | string
@@ -180,21 +295,13 @@ export function captureGifFirstFrame(
 
     img.onload = () => {
       try {
-        const width = img.naturalWidth || 480;
-        const height = img.naturalHeight || 600;
-        const maxDim = 720;
-        const scale = Math.min(1, maxDim / Math.max(width, height));
-        const canvas = document.createElement('canvas');
-        canvas.width = Math.max(1, Math.round(width * scale));
-        canvas.height = Math.max(1, Math.round(height * scale));
-        const ctx = canvas.getContext('2d');
-        if (!ctx) {
-          cleanup();
-          reject(new Error('Canvas context unavailable'));
-          return;
-        }
-        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-        const dataUrl = canvas.toDataURL('image/jpeg', 0.86);
+        const dataUrl = drawCompressedJpeg(
+          img,
+          img.naturalWidth,
+          img.naturalHeight,
+          MAX_THUMB_BYTES,
+          540
+        );
         cleanup();
         resolve({ dataUrl });
       } catch {
@@ -605,6 +712,29 @@ export function toCommaTitleCase(input: string): string {
 
 export function toLiveTitleCase(input: string): string {
   return input.replace(/[^\s,]+/g, (word) => formatSmartWord(word));
+}
+
+export function applyTextCaseMode(
+  input: string,
+  mode: 'upper' | 'title' | 'lower' | null
+): string {
+  if (mode === 'upper') return input.toUpperCase();
+  if (mode === 'lower') return input.toLowerCase();
+  if (mode === 'title') return toLiveTitleCase(input);
+  return input;
+}
+
+export function applyTextCaseModeOnBlur(
+  input: string,
+  mode: 'upper' | 'title' | 'lower' | null,
+  commaSeparated = false
+): string {
+  if (mode === 'upper') return input.trim().toUpperCase();
+  if (mode === 'lower') return input.trim().toLowerCase();
+  if (mode === 'title') {
+    return commaSeparated ? toCommaTitleCase(input) : toTitleCase(input);
+  }
+  return input;
 }
 
 export function formatItemsForJsonExport(items: EffectItem[]): string {

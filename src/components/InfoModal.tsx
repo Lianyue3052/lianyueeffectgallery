@@ -1,10 +1,14 @@
 import {
+  useCallback,
   useEffect,
   useMemo,
   useRef,
   useState,
+  type ChangeEvent,
   type DragEvent,
+  type FocusEvent,
   type FormEvent,
+  type SyntheticEvent,
 } from 'react';
 import { motion, useReducedMotion } from 'motion/react';
 import { Check, Copy, Plus, Upload, X } from 'lucide-react';
@@ -16,25 +20,30 @@ import type {
   UploadMediaType,
 } from '../types';
 import {
+  applyTextCaseMode,
+  applyTextCaseModeOnBlur,
   buildYouTubeEmbedUrl,
   captureGifFirstFrame,
   captureVideoFrameAt,
   classifyUploadedFile,
+  compressImageFileToDataUrl,
   fetchCleanSocialMedia,
   formatItemsForJsonExport,
   isAcceptedCoverFile,
-  MAX_UPLOAD_BYTES,
+  MAX_INLINE_UPLOAD_BYTES,
+  MAX_THUMB_BYTES,
   parseMediaLink,
   probeVideoDuration,
+  readFileAsDataUrl,
   toCommaTitleCase,
-  toLiveTitleCase,
   toTitleCase,
   useResolvedMediaUrl,
 } from '../lib/mediaUtils';
+import { useCaretCoordinates } from '../hooks/useCaretCoordinates';
 import {
-  isFirebaseConfigured,
-  uploadMediaToFirebaseStorage,
-} from '../lib/firebase';
+  CaretTextFormatter,
+  type TextCaseMode,
+} from './CaretTextFormatter';
 import { TrimFrameEditor } from './TrimFrameEditor';
 
 interface InfoModalProps {
@@ -121,6 +130,7 @@ export function InfoModal({
   const [uploadFile, setUploadFile] = useState<File | null>(null);
   const [uploadType, setUploadType] = useState<UploadMediaType | null>(null);
   const [uploadPreviewUrl, setUploadPreviewUrl] = useState<string | null>(null);
+  const [uploadDataUrl, setUploadDataUrl] = useState<string | null>(null);
   const [uploadPosterDataUrl, setUploadPosterDataUrl] = useState<string | null>(
     () =>
       editingItem?.media.kind === 'upload' && !initialIsDirectLink
@@ -234,6 +244,56 @@ export function InfoModal({
   const showUnrecognisedLink =
     mediaMode === 'link' && linkInput.trim().length > 0 && !parsedLink;
 
+  // Caret-tracking text formatter state
+  const [fieldModes, setFieldModes] = useState<
+    Record<string, TextCaseMode | null>
+  >({});
+  const [activeField, setActiveField] = useState<{
+    key: string;
+    element: HTMLInputElement | HTMLTextAreaElement;
+  } | null>(null);
+  const [isCaretIdle, setIsCaretIdle] = useState(false);
+  const [measureTick, setMeasureTick] = useState(0);
+  const idleTimerRef = useRef<number | null>(null);
+
+  const getDefaultFieldMode = (key: string): TextCaseMode | null =>
+    key === 'creator' || key === 'description' ? null : 'title';
+
+  const getFieldMode = useCallback(
+    (key: string): TextCaseMode | null =>
+      Object.prototype.hasOwnProperty.call(fieldModes, key)
+        ? fieldModes[key]
+        : getDefaultFieldMode(key),
+    [fieldModes]
+  );
+
+  const clearIdleTimer = useCallback(() => {
+    if (idleTimerRef.current !== null) {
+      window.clearTimeout(idleTimerRef.current);
+      idleTimerRef.current = null;
+    }
+  }, []);
+
+  const wakeFormatter = useCallback(() => {
+    setIsCaretIdle(false);
+    clearIdleTimer();
+    idleTimerRef.current = window.setTimeout(() => {
+      setIsCaretIdle(true);
+      idleTimerRef.current = null;
+    }, 2000);
+  }, [clearIdleTimer]);
+
+  const scheduleMeasure = useCallback(() => {
+    window.requestAnimationFrame(() => {
+      setMeasureTick((t) => t + 1);
+    });
+  }, []);
+
+  const caret = useCaretCoordinates(
+    mode === 'submit' ? activeField?.element ?? null : null,
+    measureTick
+  );
+
   useEffect(() => {
     const previousOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
@@ -247,10 +307,11 @@ export function InfoModal({
 
     window.addEventListener('keydown', handleKeyDown);
     return () => {
+      clearIdleTimer();
       document.body.style.overflow = previousOverflow;
       window.removeEventListener('keydown', handleKeyDown);
     };
-  }, [onClose]);
+  }, [onClose, clearIdleTimer]);
 
   useEffect(() => {
     return () => {
@@ -499,16 +560,27 @@ export function InfoModal({
     setUploadError(null);
     setFormError(null);
 
-    if (file.size > MAX_UPLOAD_BYTES) {
-      setUploadError('File exceeds the 50 MB limit.');
-      return;
-    }
-
     const kind = classifyUploadedFile(file);
     if (!kind) {
       setUploadError(
         'Unsupported file type. Use png, jpg, webp, gif, mp4, webm, or mov.'
       );
+      return;
+    }
+
+    if (kind === 'video' && file.size > MAX_INLINE_UPLOAD_BYTES) {
+      setUploadError(
+        'Videos over 700KB cannot be saved directly. Paste a TikTok, Instagram, YouTube, or direct .mp4 / .gif link in the Link tab instead.'
+      );
+      if (uploadInputRef.current) uploadInputRef.current.value = '';
+      return;
+    }
+
+    if (kind === 'gif' && file.size > MAX_INLINE_UPLOAD_BYTES) {
+      setUploadError(
+        'GIFs over 700KB exceed database limits. Compress it under 700KB or paste a direct .gif link in the Link tab instead.'
+      );
+      if (uploadInputRef.current) uploadInputRef.current.value = '';
       return;
     }
 
@@ -518,6 +590,7 @@ export function InfoModal({
     setUploadFile(file);
     setUploadType(kind);
     setUploadPreviewUrl(objectUrl);
+    setUploadDataUrl(null);
     setUploadPosterDataUrl(null);
     setVideoDuration(0);
     setThumbTime(0);
@@ -525,7 +598,52 @@ export function InfoModal({
     setEndTime(undefined);
     hasManualUploadThumbRef.current = false;
 
-    if (kind === 'video') {
+    if (kind === 'image') {
+      try {
+        const compressed = await compressImageFileToDataUrl(
+          file,
+          MAX_INLINE_UPLOAD_BYTES,
+          1080
+        );
+        setUploadDataUrl(compressed);
+        setUploadPosterDataUrl(compressed);
+      } catch (err) {
+        setUploadError(
+          err instanceof Error
+            ? err.message
+            : 'Could not compress image under 700KB.'
+        );
+      }
+    } else if (kind === 'gif') {
+      try {
+        const dataUrl = await readFileAsDataUrl(file);
+        setUploadDataUrl(dataUrl);
+      } catch (err) {
+        setUploadError(
+          err instanceof Error
+            ? err.message
+            : 'GIF exceeds inline database limits. Paste a .gif link instead.'
+        );
+      }
+      try {
+        const res = await captureGifFirstFrame(file);
+        setUploadPosterDataUrl(res.dataUrl);
+      } catch {
+        // Optional poster fallback
+      }
+    } else if (kind === 'video') {
+      try {
+        const dataUrl = await readFileAsDataUrl(file);
+        setUploadDataUrl(dataUrl);
+      } catch (err) {
+        setUploadError(
+          err instanceof Error
+            ? err.message
+            : 'Video exceeds inline database limits. Paste a video link in the Link tab instead.'
+        );
+        return;
+      }
+
       try {
         const dur = await probeVideoDuration(file);
         const midpoint = dur > 0 ? dur / 2 : 0.5;
@@ -538,13 +656,6 @@ export function InfoModal({
         }
       } catch {
         // Fallback smoothly if frame capture fails
-      }
-    } else if (kind === 'gif') {
-      try {
-        const res = await captureGifFirstFrame(file);
-        setUploadPosterDataUrl(res.dataUrl);
-      } catch {
-        // Fallback to raw objectUrl at save time if canvas fails
       }
     }
   };
@@ -580,6 +691,7 @@ export function InfoModal({
     setUploadFile(null);
     setUploadType(null);
     setUploadPreviewUrl(null);
+    setUploadDataUrl(null);
     setUploadPosterDataUrl(null);
     setVideoDuration(0);
     setThumbTime(0);
@@ -590,14 +702,9 @@ export function InfoModal({
     if (uploadInputRef.current) uploadInputRef.current.value = '';
   };
 
-  const handleSelectCoverFile = (file: File) => {
+  const handleSelectCoverFile = async (file: File) => {
     setCoverError(null);
     setFormError(null);
-
-    if (file.size > MAX_UPLOAD_BYTES) {
-      setCoverError('Cover image exceeds the 50 MB limit.');
-      return;
-    }
 
     if (!isAcceptedCoverFile(file)) {
       setCoverError('Cover must be png, jpg, webp, or gif.');
@@ -608,14 +715,22 @@ export function InfoModal({
     setExistingCoverPoster(null);
     setCoverFile(file);
     setCoverPreviewUrl(URL.createObjectURL(file));
+    setCoverDataUrl(null);
 
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        setCoverDataUrl(reader.result);
-      }
-    };
-    reader.readAsDataURL(file);
+    try {
+      const compressedThumb = await compressImageFileToDataUrl(
+        file,
+        MAX_THUMB_BYTES,
+        540
+      );
+      setCoverDataUrl(compressedThumb);
+    } catch (err) {
+      setCoverError(
+        err instanceof Error
+          ? err.message
+          : 'Could not compress cover thumbnail under 120KB.'
+      );
+    }
   };
 
   const handleClearCover = () => {
@@ -658,37 +773,231 @@ export function InfoModal({
     setToolsEquipment((prev) => [...prev, { tool: '', details: '' }]);
   };
 
-  const handleUpdateToolRow = (
-    index: number,
-    field: keyof ToolEquipment,
-    value: string
-  ) => {
-    setToolsEquipment((prev) =>
-      prev.map((row, idx) => (idx === index ? { ...row, [field]: value } : row))
-    );
-  };
+  const handleUpdateToolRow = useCallback(
+    (index: number, field: keyof ToolEquipment, value: string) => {
+      setToolsEquipment((prev) =>
+        prev.map((row, idx) => (idx === index ? { ...row, [field]: value } : row))
+      );
+    },
+    []
+  );
 
   const handleRemoveToolRow = (index: number) => {
+    if (activeField?.key.startsWith('tool-')) {
+      clearIdleTimer();
+      setActiveField(null);
+    }
+    setFieldModes((prev) => {
+      const next: Record<string, TextCaseMode | null> = {};
+      for (const [key, val] of Object.entries(prev)) {
+        const match = key.match(/^tool-(\d+)-(tool|details)$/);
+        if (!match) {
+          next[key] = val;
+          continue;
+        }
+        const rowIdx = Number(match[1]);
+        const subField = match[2];
+        if (rowIdx < index) {
+          next[key] = val;
+        } else if (rowIdx > index) {
+          next[`tool-${rowIdx - 1}-${subField}`] = val;
+        }
+      }
+      return next;
+    });
     setToolsEquipment((prev) => prev.filter((_, idx) => idx !== index));
+  };
+
+  const getFieldAccessor = (
+    key: string
+  ): { value: string; setValue: (next: string) => void } | null => {
+    if (key === 'title') return { value: title, setValue: setTitle };
+    if (key === 'creator') {
+      return { value: editorCreator, setValue: setEditorCreator };
+    }
+    if (key === 'section') return { value: section, setValue: setSection };
+    if (key === 'effects') return { value: effectsRaw, setValue: setEffectsRaw };
+    if (key === 'description') {
+      return { value: description, setValue: setDescription };
+    }
+    const toolMatch = key.match(/^tool-(\d+)-(tool|details)$/);
+    if (toolMatch) {
+      const idx = Number(toolMatch[1]);
+      const subField = toolMatch[2] as keyof ToolEquipment;
+      const row = toolsEquipment[idx];
+      if (!row) return null;
+      return {
+        value: row[subField],
+        setValue: (next) => handleUpdateToolRow(idx, subField, next),
+      };
+    }
+    return null;
+  };
+
+  const bindFormatterField = (
+    fieldKey: string,
+    setValue: (next: string) => void,
+    commaSeparated = false
+  ) => ({
+    onFocus: (e: FocusEvent<HTMLInputElement | HTMLTextAreaElement>) => {
+      setActiveField({ key: fieldKey, element: e.currentTarget });
+      wakeFormatter();
+      scheduleMeasure();
+    },
+    onBlur: (e: FocusEvent<HTMLInputElement | HTMLTextAreaElement>) => {
+      const el = e.currentTarget;
+      const modeForField = getFieldMode(fieldKey);
+      const formatted = applyTextCaseModeOnBlur(
+        el.value,
+        modeForField,
+        commaSeparated
+      );
+      if (formatted !== el.value) {
+        setValue(formatted);
+      }
+      clearIdleTimer();
+      setActiveField((prev) => (prev?.element === el ? null : prev));
+    },
+    onMouseDown: () => {
+      wakeFormatter();
+      scheduleMeasure();
+    },
+    onClick: () => {
+      wakeFormatter();
+      scheduleMeasure();
+    },
+    onKeyDown: () => {
+      wakeFormatter();
+      scheduleMeasure();
+    },
+    onKeyUp: () => {
+      wakeFormatter();
+      scheduleMeasure();
+    },
+    onSelect: (e: SyntheticEvent<HTMLInputElement | HTMLTextAreaElement>) => {
+      if (document.activeElement === e.currentTarget) {
+        wakeFormatter();
+        scheduleMeasure();
+      }
+    },
+    onChange: (
+      e: ChangeEvent<HTMLInputElement | HTMLTextAreaElement>
+    ) => {
+      const el = e.currentTarget;
+      const rawValue = el.value;
+      const selStart = el.selectionStart;
+      const selEnd = el.selectionEnd;
+      const modeForField = getFieldMode(fieldKey);
+      const nextValue = applyTextCaseMode(rawValue, modeForField);
+      setValue(nextValue);
+      wakeFormatter();
+      window.requestAnimationFrame(() => {
+        if (
+          document.activeElement === el &&
+          selStart !== null &&
+          selEnd !== null
+        ) {
+          const clampedStart = Math.min(selStart, nextValue.length);
+          const clampedEnd = Math.min(selEnd, nextValue.length);
+          el.setSelectionRange(clampedStart, clampedEnd);
+        }
+        setMeasureTick((t) => t + 1);
+      });
+    },
+  });
+
+  const handleSelectFormatterMode = (clickedMode: TextCaseMode) => {
+    if (!activeField) return;
+    const { key, element } = activeField;
+    const accessor = getFieldAccessor(key);
+    if (!accessor) return;
+
+    const currentMode = getFieldMode(key);
+    wakeFormatter();
+
+    if (currentMode === clickedMode) {
+      setFieldModes((prev) => ({ ...prev, [key]: null }));
+      scheduleMeasure();
+      return;
+    }
+
+    setFieldModes((prev) => ({ ...prev, [key]: clickedMode }));
+
+    const currentValue = accessor.value;
+    const selStart = element.selectionStart ?? currentValue.length;
+    const selEnd = element.selectionEnd ?? currentValue.length;
+
+    let nextValue: string;
+    let nextSelStart = selStart;
+    let nextSelEnd = selEnd;
+
+    if (selStart < selEnd) {
+      const selectedSlice = currentValue.slice(selStart, selEnd);
+      const transformedSlice = applyTextCaseMode(selectedSlice, clickedMode);
+      nextValue =
+        currentValue.slice(0, selStart) +
+        transformedSlice +
+        currentValue.slice(selEnd);
+      nextSelStart = selStart;
+      nextSelEnd = selStart + transformedSlice.length;
+    } else {
+      nextValue = applyTextCaseMode(currentValue, clickedMode);
+      nextSelStart = Math.min(selStart, nextValue.length);
+      nextSelEnd = Math.min(selEnd, nextValue.length);
+    }
+
+    if (nextValue !== currentValue) {
+      accessor.setValue(nextValue);
+    }
+
+    window.requestAnimationFrame(() => {
+      if (document.activeElement === element) {
+        element.setSelectionRange(nextSelStart, nextSelEnd);
+      }
+      setMeasureTick((t) => t + 1);
+    });
   };
 
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault();
     setFormError(null);
 
-    const trimmedTitle = toTitleCase(title);
-    const trimmedCreator = editorCreator.trim();
-    const formattedSection = toTitleCase(section) || toTitleCase(defaultSection);
-    const parsedEffects = effectsRaw
+    const trimmedTitle = applyTextCaseModeOnBlur(
+      title,
+      getFieldMode('title')
+    ).trim();
+    const trimmedCreator = applyTextCaseModeOnBlur(
+      editorCreator,
+      getFieldMode('creator')
+    ).trim();
+    const formattedSection =
+      applyTextCaseModeOnBlur(section, getFieldMode('section')).trim() ||
+      toTitleCase(defaultSection);
+    const formattedEffectsStr = applyTextCaseModeOnBlur(
+      effectsRaw,
+      getFieldMode('effects'),
+      true
+    );
+    const parsedEffects = formattedEffectsStr
       .split(',')
-      .map((s) => toTitleCase(s))
+      .map((s) => s.trim())
       .filter(Boolean);
     const cleanedTools = toolsEquipment
-      .map((row) => ({
-        tool: toTitleCase(row.tool),
-        details: toTitleCase(row.details),
+      .map((row, idx) => ({
+        tool: applyTextCaseModeOnBlur(
+          row.tool,
+          getFieldMode(`tool-${idx}-tool`)
+        ).trim(),
+        details: applyTextCaseModeOnBlur(
+          row.details,
+          getFieldMode(`tool-${idx}-details`)
+        ).trim(),
       }))
       .filter((row) => row.tool || row.details);
+    const formattedDescription = applyTextCaseModeOnBlur(
+      description,
+      getFieldMode('description')
+    ).trim();
 
     if (!trimmedTitle) {
       setFormError('Edit title is required.');
@@ -718,7 +1027,7 @@ export function InfoModal({
         editorCreator: trimmedCreator || undefined,
         effects: parsedEffects,
         toolsEquipment: cleanedTools.length > 0 ? cleanedTools : undefined,
-        description: description.trim(),
+        description: formattedDescription,
       };
 
       if (mediaMode === 'upload') {
@@ -739,18 +1048,35 @@ export function InfoModal({
         }
 
         if (!uploadFile || !uploadType) {
-          setFormError('Upload an image, GIF, or video file.');
-          setIsSubmitting(false);
+          setFormError('Upload an image, GIF, or small clip under 700KB.');
           return;
         }
 
-        const mediaUrl = isFirebaseConfigured
-          ? await uploadMediaToFirebaseStorage(uploadFile)
-          : URL.createObjectURL(uploadFile);
+        if (
+          (uploadType === 'video' || uploadType === 'gif') &&
+          uploadFile.size > MAX_INLINE_UPLOAD_BYTES
+        ) {
+          setFormError(
+            'Files over 700KB cannot be saved directly. Paste a TikTok, Instagram, YouTube, or direct .mp4 / .gif link in the Link tab instead.'
+          );
+          return;
+        }
+
+        let mediaUrl = uploadDataUrl;
+        if (!mediaUrl) {
+          mediaUrl =
+            uploadType === 'image'
+              ? await compressImageFileToDataUrl(
+                  uploadFile,
+                  MAX_INLINE_UPLOAD_BYTES,
+                  1080
+                )
+              : await readFileAsDataUrl(uploadFile);
+        }
 
         const poster =
           uploadType === 'video' || uploadType === 'gif'
-            ? uploadPosterDataUrl || mediaUrl
+            ? uploadPosterDataUrl || ''
             : mediaUrl;
 
         const savedItem: EffectItem = {
@@ -777,18 +1103,17 @@ export function InfoModal({
         setFormError(
           'Paste a valid YouTube, TikTok, Instagram, or direct .gif/.mp4/.webm link.'
         );
-        setIsSubmitting(false);
         return;
       }
 
       if (parsedLink.kind === 'direct') {
-        let posterValue = directPosterDataUrl || parsedLink.url;
+        let posterValue =
+          directPosterDataUrl ||
+          (parsedLink.mediaType === 'gif' ? parsedLink.url : '');
         if (coverFile) {
-          if (coverDataUrl) {
-            posterValue = coverDataUrl;
-          } else if (isFirebaseConfigured) {
-            posterValue = await uploadMediaToFirebaseStorage(coverFile);
-          }
+          posterValue =
+            coverDataUrl ||
+            (await compressImageFileToDataUrl(coverFile, MAX_THUMB_BYTES, 540));
         }
 
         const savedItem: EffectItem = {
@@ -815,11 +1140,9 @@ export function InfoModal({
       let coverFileName: string | undefined;
 
       if (coverFile) {
-        if (coverDataUrl) {
-          posterUrl = coverDataUrl;
-        } else if (isFirebaseConfigured) {
-          posterUrl = await uploadMediaToFirebaseStorage(coverFile);
-        }
+        posterUrl =
+          coverDataUrl ||
+          (await compressImageFileToDataUrl(coverFile, MAX_THUMB_BYTES, 540));
         coverFileName = coverFile.name;
       } else if (existingCoverPoster) {
         posterUrl = existingCoverPoster.poster;
@@ -856,6 +1179,7 @@ export function InfoModal({
           ? err.message
           : 'Could not save effect. Please try again.'
       );
+    } finally {
       setIsSubmitting(false);
     }
   };
@@ -982,7 +1306,7 @@ export function InfoModal({
           </div>
         ) : (
           <form onSubmit={handleSubmit} className="mt-5 space-y-4 text-[13px]">
-            {/* 1. Edit title (required, smart Title Case) */}
+            {/* 1. Edit title */}
             <div>
               <label htmlFor="submit-title" className="block text-[12px] text-[#8A8A8A] mb-1.5">
                 Edit title <span className="text-[#5C5C5C]">*</span>
@@ -992,14 +1316,13 @@ export function InfoModal({
                 type="text"
                 required
                 value={title}
-                onChange={(e) => setTitle(toLiveTitleCase(e.target.value))}
-                onBlur={() => setTitle((prev) => toTitleCase(prev))}
+                {...bindFormatterField('title', setTitle)}
                 placeholder="Anamorphic Whip Cut"
                 className="w-full h-10 px-3 rounded-[4px] border border-[#1C1C1C] bg-[#0B0B0B] text-[#F2F2F2] placeholder:text-[#5C5C5C] focus:border-[#3A3A3A] focus:outline-none"
               />
             </div>
 
-            {/* 2. Editor / Creator (exact casing preserved) */}
+            {/* 2. Editor / Creator (defaults to exact casing until toggled) */}
             <div>
               <label htmlFor="submit-creator" className="block text-[12px] text-[#8A8A8A] mb-1.5">
                 Editor / Creator
@@ -1008,13 +1331,13 @@ export function InfoModal({
                 id="submit-creator"
                 type="text"
                 value={editorCreator}
-                onChange={(e) => setEditorCreator(e.target.value)}
+                {...bindFormatterField('creator', setEditorCreator)}
                 placeholder="e.g., @kiuzr or Creator Name"
                 className="w-full h-10 px-3 rounded-[4px] border border-[#1C1C1C] bg-[#0B0B0B] text-[#F2F2F2] placeholder:text-[#5C5C5C] focus:border-[#3A3A3A] focus:outline-none"
               />
             </div>
 
-            {/* 3. Section (smart Title Case) */}
+            {/* 3. Section */}
             <div>
               <label htmlFor="submit-section" className="block text-[12px] text-[#8A8A8A] mb-1.5">
                 Section <span className="text-[#5C5C5C]">*</span>
@@ -1024,14 +1347,13 @@ export function InfoModal({
                 type="text"
                 required
                 value={section}
-                onChange={(e) => setSection(toLiveTitleCase(e.target.value))}
-                onBlur={() => setSection((prev) => toTitleCase(prev))}
+                {...bindFormatterField('section', setSection)}
                 placeholder="e.g., Motion Graphics, Flow, Editing Styles"
                 className="w-full h-10 px-3 rounded-[4px] border border-[#1C1C1C] bg-[#0B0B0B] text-[#F2F2F2] placeholder:text-[#5C5C5C] focus:border-[#3A3A3A] focus:outline-none"
               />
             </div>
 
-            {/* 4. Effects used (comma separated, required, smart Title Case) */}
+            {/* 4. Effects used (comma separated, required) */}
             <div>
               <label htmlFor="submit-effects" className="block text-[12px] text-[#8A8A8A] mb-1.5">
                 Effects used (comma separated) <span className="text-[#5C5C5C]">*</span>
@@ -1041,14 +1363,13 @@ export function InfoModal({
                 type="text"
                 required
                 value={effectsRaw}
-                onChange={(e) => setEffectsRaw(toLiveTitleCase(e.target.value))}
-                onBlur={() => setEffectsRaw((prev) => toCommaTitleCase(prev))}
+                {...bindFormatterField('effects', setEffectsRaw, true)}
                 placeholder="S_Shake, Twixtor, RSMB"
                 className="w-full h-10 px-3 rounded-[4px] border border-[#1C1C1C] bg-[#0B0B0B] text-[#F2F2F2] placeholder:text-[#5C5C5C] focus:border-[#3A3A3A] focus:outline-none"
               />
             </div>
 
-            {/* 5. Tools / Equipment used builder (no dropdowns, smart Title Case) */}
+            {/* 5. Tools / Equipment used builder (no dropdowns) */}
             <div>
               <div className="flex items-center justify-between gap-2 mb-1.5">
                 <span className="text-[12px] text-[#8A8A8A]">
@@ -1075,16 +1396,9 @@ export function InfoModal({
                         type="text"
                         aria-label={`Tool / Equipment ${index + 1}`}
                         value={row.tool}
-                        onChange={(e) =>
-                          handleUpdateToolRow(
-                            index,
-                            'tool',
-                            toLiveTitleCase(e.target.value)
-                          )
-                        }
-                        onBlur={() =>
-                          handleUpdateToolRow(index, 'tool', toTitleCase(row.tool))
-                        }
+                        {...bindFormatterField(`tool-${index}-tool`, (next) =>
+                          handleUpdateToolRow(index, 'tool', next)
+                        )}
                         placeholder="e.g., After Effects, Camera, Blender"
                         className="w-[42%] min-w-0 h-8 px-2.5 rounded-[4px] border border-[#1C1C1C] bg-[#070707] text-[12px] text-[#F2F2F2] placeholder:text-[#5C5C5C] focus:border-[#3A3A3A] focus:outline-none"
                       />
@@ -1092,20 +1406,9 @@ export function InfoModal({
                         type="text"
                         aria-label={`Specific details ${index + 1}`}
                         value={row.details}
-                        onChange={(e) =>
-                          handleUpdateToolRow(
-                            index,
-                            'details',
-                            toLiveTitleCase(e.target.value)
-                          )
-                        }
-                        onBlur={() =>
-                          handleUpdateToolRow(
-                            index,
-                            'details',
-                            toTitleCase(row.details)
-                          )
-                        }
+                        {...bindFormatterField(`tool-${index}-details`, (next) =>
+                          handleUpdateToolRow(index, 'details', next)
+                        )}
                         placeholder="e.g., Sapphire Plugin, Sony FX3 24mm, RSMB"
                         className="flex-1 min-w-0 h-8 px-2.5 rounded-[4px] border border-[#1C1C1C] bg-[#070707] text-[12px] text-[#F2F2F2] placeholder:text-[#5C5C5C] focus:border-[#3A3A3A] focus:outline-none"
                       />
@@ -1123,7 +1426,7 @@ export function InfoModal({
               )}
             </div>
 
-            {/* 6. Description (no auto Title Case) */}
+            {/* 6. Description (defaults to exact casing until toggled) */}
             <div>
               <label htmlFor="submit-desc" className="block text-[12px] text-[#8A8A8A] mb-1.5">
                 Description
@@ -1132,7 +1435,7 @@ export function InfoModal({
                 id="submit-desc"
                 rows={2}
                 value={description}
-                onChange={(e) => setDescription(e.target.value)}
+                {...bindFormatterField('description', setDescription)}
                 placeholder="Brief breakdown of timing, curves, and look."
                 className="w-full p-3 rounded-[4px] border border-[#1C1C1C] bg-[#0B0B0B] text-[#F2F2F2] placeholder:text-[#5C5C5C] focus:border-[#3A3A3A] focus:outline-none resize-none"
               />
@@ -1223,7 +1526,7 @@ export function InfoModal({
                         Drop a file or click to browse
                       </p>
                       <p className="mt-1 text-[11px] text-[#8A8A8A]">
-                        png, jpg, webp, gif, mp4, webm, mov · max 50 MB
+                        images/GIFs saved inline · videos max 700 KB (use Link tab for clips)
                       </p>
                     </div>
                   ) : (
@@ -1375,7 +1678,7 @@ export function InfoModal({
                         accept=".png,.jpg,.jpeg,.webp,.gif,image/png,image/jpeg,image/webp,image/gif"
                         onChange={(e) => {
                           const file = e.target.files?.[0];
-                          if (file) handleSelectCoverFile(file);
+                          if (file) void handleSelectCoverFile(file);
                         }}
                         className="sr-only"
                       />
@@ -1471,6 +1774,7 @@ export function InfoModal({
                             ? err.message
                             : 'Could not delete effect.'
                         );
+                      } finally {
                         setIsSubmitting(false);
                       }
                     }}
@@ -1488,6 +1792,14 @@ export function InfoModal({
           </form>
         )}
       </motion.div>
+
+      <CaretTextFormatter
+        isOpen={mode === 'submit' && Boolean(activeField)}
+        isIdle={isCaretIdle}
+        caret={caret}
+        activeMode={activeField ? getFieldMode(activeField.key) : null}
+        onSelectMode={handleSelectFormatterMode}
+      />
     </motion.div>
   );
 }

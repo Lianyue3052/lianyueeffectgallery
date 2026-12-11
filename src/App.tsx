@@ -13,16 +13,20 @@ import {
   motion,
   useReducedMotion,
 } from 'motion/react';
-import { Plus } from 'lucide-react';
+import { Check, Copy, ExternalLink, Plus, X } from 'lucide-react';
 import Lenis from 'lenis';
 import { EFFECTS_DATA, SECTIONS } from './data.js';
 import type { EffectItem, SectionName } from './types';
 import {
   addEffectToFirestore,
   deleteEffectFromFirestore,
+  extractFirestoreSetupError,
+  FIRESTORE_CONSOLE_URL,
   isFirebaseConfigured,
+  OPEN_FIRESTORE_RULES,
   subscribeToEffectsCollection,
   updateEffectInFirestore,
+  type FirestoreSetupErrorInfo,
 } from './lib/firebase';
 import { toTitleCase } from './lib/mediaUtils';
 import { Header } from './components/Header';
@@ -46,11 +50,12 @@ export default function App() {
   const searchInputRef = useRef<HTMLInputElement>(null);
   const lenisRef = useRef<Lenis | null>(null);
 
-  const [items, setItems] = useState<EffectItem[]>(() =>
-    isFirebaseConfigured ? [] : getStarterItems()
-  );
-  const [isInitialLoaded, setIsInitialLoaded] = useState(!isFirebaseConfigured);
-  const [isUsingFallback, setIsUsingFallback] = useState(!isFirebaseConfigured);
+  const [items, setItems] = useState<EffectItem[]>(() => getStarterItems());
+  const [isUsingFallback, setIsUsingFallback] = useState(true);
+  const [firestoreSetupError, setFirestoreSetupError] =
+    useState<FirestoreSetupErrorInfo | null>(null);
+  const [isBannerDismissed, setIsBannerDismissed] = useState(false);
+  const [copiedRules, setCopiedRules] = useState(false);
   const [activeSection, setActiveSection] = useState<SectionName>(SECTIONS[0]);
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [selectedEffect, setSelectedEffect] = useState<EffectItem | null>(null);
@@ -61,20 +66,34 @@ export default function App() {
 
   const isAnyModalOpen = Boolean(selectedEffect || infoModal);
 
-  // Subscribe to Firestore `effects` collection ordered by createdAt descending
+  const recordFirestoreError = useCallback((err: unknown) => {
+    const setupErr = extractFirestoreSetupError(err);
+    if (setupErr) {
+      setFirestoreSetupError(setupErr);
+      setIsBannerDismissed(false);
+    }
+  }, []);
+
+  // Subscribe to Firestore `effects` collection (sorted client-side, never dropping docs)
   useEffect(() => {
     if (!isFirebaseConfigured) {
       setItems(getStarterItems());
       setIsUsingFallback(true);
-      setIsInitialLoaded(true);
+      setFirestoreSetupError(null);
       return;
     }
 
     const unsubscribe = subscribeToEffectsCollection(
       (liveItems) => {
+        setFirestoreSetupError(null);
+        if (liveItems.length === 0) {
+          setItems(getStarterItems());
+          setIsUsingFallback(true);
+          return;
+        }
+
         setItems(liveItems);
         setIsUsingFallback(false);
-        setIsInitialLoaded(true);
         setSelectedEffect((prev) =>
           prev ? (liveItems.find((i) => i.id === prev.id) ?? null) : null
         );
@@ -82,18 +101,17 @@ export default function App() {
           prev ? (liveItems.find((i) => i.id === prev.id) ?? null) : null
         );
       },
-      () => {
-        // Graceful fallback to starter cards if Firestore rules or connection block reads
+      (err) => {
         setItems(getStarterItems());
         setIsUsingFallback(true);
-        setIsInitialLoaded(true);
+        recordFirestoreError(err);
       }
     );
 
     return () => {
       unsubscribe();
     };
-  }, []);
+  }, [recordFirestoreError]);
 
   // Lenis buttery inertia scrolling
   useEffect(() => {
@@ -217,15 +235,21 @@ export default function App() {
     savedItem: EffectItem,
     isEditing: boolean
   ) => {
-    if (isFirebaseConfigured && !isUsingFallback) {
-      if (isEditing) {
-        await updateEffectInFirestore(savedItem);
-      } else {
-        await addEffectToFirestore(savedItem);
+    if (isFirebaseConfigured) {
+      try {
+        if (isEditing && !isUsingFallback) {
+          await updateEffectInFirestore(savedItem);
+        } else {
+          await addEffectToFirestore(savedItem);
+        }
+        setFirestoreSetupError(null);
+        setActiveSection(savedItem.section);
+        setSearchQuery('');
+        return;
+      } catch (err) {
+        recordFirestoreError(err);
+        throw err;
       }
-      setActiveSection(savedItem.section);
-      setSearchQuery('');
-      return;
     }
 
     // Local fallback when VITE_FIREBASE_API_KEY is missing
@@ -243,16 +267,41 @@ export default function App() {
   const handleDeleteEffect = useCallback(
     async (id: string) => {
       if (isFirebaseConfigured && !isUsingFallback) {
-        await deleteEffectFromFirestore(id);
-        return;
+        try {
+          await deleteEffectFromFirestore(id);
+          setFirestoreSetupError(null);
+          return;
+        } catch (err) {
+          recordFirestoreError(err);
+          throw err;
+        }
       }
 
       setItems((prev) => prev.filter((item) => item.id !== id));
       setSelectedEffect((prev) => (prev?.id === id ? null : prev));
       setEditingItem((prev) => (prev?.id === id ? null : prev));
     },
-    [isUsingFallback]
+    [isUsingFallback, recordFirestoreError]
   );
+
+  const handleCopyFirestoreRules = useCallback(async () => {
+    try {
+      await navigator.clipboard.writeText(OPEN_FIRESTORE_RULES);
+      setCopiedRules(true);
+      window.setTimeout(() => setCopiedRules(false), 2000);
+    } catch {
+      const textarea = document.createElement('textarea');
+      textarea.value = OPEN_FIRESTORE_RULES;
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
+      textarea.select();
+      document.execCommand('copy');
+      document.body.removeChild(textarea);
+      setCopiedRules(true);
+      window.setTimeout(() => setCopiedRules(false), 2000);
+    }
+  }, []);
 
   const handleOpenCreateModal = useCallback(() => {
     setEditingItem(null);
@@ -342,6 +391,69 @@ export default function App() {
           }}
         />
 
+        <AnimatePresence>
+          {firestoreSetupError && !isBannerDismissed && (
+            <motion.div
+              role="alert"
+              initial={{ opacity: 0, y: -6 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -6 }}
+              transition={{ duration: shouldReduceMotion ? 0.08 : 0.16 }}
+              className="w-full max-w-[1440px] mx-auto px-6 md:px-12 lg:px-16 pt-2"
+            >
+              <div className="rounded-[6px] border border-[#262626] bg-[#111111] px-4 py-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 shadow-[0_8px_24px_rgba(0,0,0,0.6)]">
+                <div className="min-w-0">
+                  <p className="text-[12px] font-medium text-[#F2F2F2]">
+                    Firebase Firestore setup needed ({firestoreSetupError.code})
+                  </p>
+                  <p className="mt-0.5 text-[12px] text-[#8A8A8A] break-words">
+                    {firestoreSetupError.message}
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={handleCopyFirestoreRules}
+                    className="h-8 px-3 rounded-[4px] border border-[#262626] bg-[#181818] hover:bg-[#222222] text-[12px] text-[#F2F2F2] transition-colors inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    {copiedRules ? (
+                      <>
+                        <Check className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>Copied rules</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>Copy Firestore Rules</span>
+                      </>
+                    )}
+                  </button>
+
+                  <a
+                    href={FIRESTORE_CONSOLE_URL}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="h-8 px-3 rounded-[4px] bg-[#F2F2F2] hover:bg-white text-[12px] font-medium text-black transition-colors inline-flex items-center gap-1.5"
+                  >
+                    <span>Open Firestore</span>
+                    <ExternalLink className="w-3 h-3" aria-hidden="true" />
+                  </a>
+
+                  <button
+                    type="button"
+                    onClick={() => setIsBannerDismissed(true)}
+                    aria-label="Dismiss Firebase setup banner"
+                    className="h-8 w-8 flex items-center justify-center rounded-[4px] text-[#8A8A8A] hover:text-[#F2F2F2] transition-colors cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" aria-hidden="true" />
+                  </button>
+                </div>
+              </div>
+            </motion.div>
+          )}
+        </AnimatePresence>
+
         <main className="flex-1">
           <Hero
             searchQuery={searchQuery}
@@ -363,54 +475,50 @@ export default function App() {
               aria-label={`${activeSection} gallery`}
               className="w-full max-w-[1440px] mx-auto px-6 md:px-12 lg:px-16 pb-20"
             >
-              {!isInitialLoaded ? (
-                <div className="py-24" />
-              ) : (
-                <AnimatePresence mode="wait">
-                  <motion.div
-                    key={activeSection}
-                    initial={{ opacity: 0 }}
-                    animate={{ opacity: 1 }}
-                    exit={{ opacity: 0 }}
-                    transition={{ duration: shouldReduceMotion ? 0.1 : 0.16 }}
-                  >
-                    {filteredItems.length > 0 ? (
-                      <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-x-6 gap-y-8">
-                        {filteredItems.map((item, idx) => (
-                          <EffectCard
-                            key={item.id}
-                            item={item}
-                            index={idx}
-                            isModalOpen={isAnyModalOpen}
-                            onSelect={setSelectedEffect}
-                            onEdit={handleStartEdit}
-                            onContextMenu={handleCardContextMenu}
-                          />
-                        ))}
-                      </div>
-                    ) : items.length === 0 ? (
-                      <div className="py-24 text-center border-t border-[#1C1C1C]">
-                        <p className="text-[14px] text-[#8A8A8A]">
-                          No edits submitted yet.
-                        </p>
-                      </div>
-                    ) : (
-                      <div className="py-24 text-center border-t border-[#1C1C1C]">
-                        <p className="text-[14px] text-[#8A8A8A]">
-                          No effects match “{searchQuery}”.
-                        </p>
-                        <button
-                          type="button"
-                          onClick={() => setSearchQuery('')}
-                          className="mt-4 text-[13px] text-[#F2F2F2] hover:opacity-80 transition-opacity cursor-pointer"
-                        >
-                          Reset search
-                        </button>
-                      </div>
-                    )}
-                  </motion.div>
-                </AnimatePresence>
-              )}
+              <AnimatePresence mode="wait">
+                <motion.div
+                  key={activeSection}
+                  initial={{ opacity: 0 }}
+                  animate={{ opacity: 1 }}
+                  exit={{ opacity: 0 }}
+                  transition={{ duration: shouldReduceMotion ? 0.1 : 0.16 }}
+                >
+                  {filteredItems.length > 0 ? (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-x-6 gap-y-8">
+                      {filteredItems.map((item, idx) => (
+                        <EffectCard
+                          key={item.id}
+                          item={item}
+                          index={idx}
+                          isModalOpen={isAnyModalOpen}
+                          onSelect={setSelectedEffect}
+                          onEdit={handleStartEdit}
+                          onContextMenu={handleCardContextMenu}
+                        />
+                      ))}
+                    </div>
+                  ) : items.length === 0 ? (
+                    <div className="py-24 text-center border-t border-[#1C1C1C]">
+                      <p className="text-[14px] text-[#8A8A8A]">
+                        No edits submitted yet.
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="py-24 text-center border-t border-[#1C1C1C]">
+                      <p className="text-[14px] text-[#8A8A8A]">
+                        No effects match “{searchQuery}”.
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => setSearchQuery('')}
+                        className="mt-4 text-[13px] text-[#F2F2F2] hover:opacity-80 transition-opacity cursor-pointer"
+                      >
+                        Reset search
+                      </button>
+                    </div>
+                  )}
+                </motion.div>
+              </AnimatePresence>
             </section>
 
             <AnimatePresence>
