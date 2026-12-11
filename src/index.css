@@ -6,7 +6,6 @@
   }
 
   html {
-    scroll-behavior: smooth;
     scrollbar-width: none;
     -ms-overflow-style: none;
   }
@@ -53,4 +52,34 @@
 
 .no-scrollbar::-webkit-scrollbar {
   display: none;
+}
+
+/* Dual-range timeline inputs layered over a shared track */
+.dual-range-input {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  pointer-events: none;
+}
+
+.dual-range-input::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  pointer-events: auto;
+  width: 12px;
+  height: 12px;
+  border-radius: 9999px;
+  background: #f2f2f2;
+  border: 1.5px solid #000000;
+  cursor: ew-resize;
+}
+
+.dual-range-input::-moz-range-thumb {
+  pointer-events: auto;
+  width: 12px;
+  height: 12px;
+  border-radius: 9999px;
+  background: #f2f2f2;
+  border: 1.5px solid #000000;
+  cursor: ew-resize;
 }

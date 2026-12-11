@@ -1,21 +1,8 @@
-import { useEffect, useState, type CSSProperties } from 'react';
+import { useEffect, useState } from 'react';
 import { get, set } from 'idb-keyval';
-import type {
-  EffectItem,
-  EmbedPlatform,
-  MediaCrop,
-  MediaTrim,
-  UploadMediaType,
-} from '../types';
+import type { EffectItem, EmbedPlatform, UploadMediaType } from '../types';
 
 export const MAX_UPLOAD_BYTES = 50 * 1024 * 1024; // 50 MB
-export const CARD_ASPECT_RATIO = 4 / 5; // 0.8
-
-export const DEFAULT_CROP: MediaCrop = {
-  zoom: 1,
-  offsetX: 0,
-  offsetY: 0,
-};
 
 export interface StoredMediaRecord {
   blob: Blob;
@@ -131,88 +118,43 @@ export function isAcceptedCoverFile(file: File): boolean {
   );
 }
 
-/**
- * Computes cover dimensions (%) inside a container of containerRatio
- * so the media fills 100% of both axes at zoom=1 with no black bars.
- */
-export function getCoverBoxPercent(
-  mediaRatio = CARD_ASPECT_RATIO,
-  containerRatio = CARD_ASPECT_RATIO
-): { widthPct: number; heightPct: number } {
-  const safeMedia =
-    Number.isFinite(mediaRatio) && mediaRatio > 0.1 ? mediaRatio : containerRatio;
-
-  if (safeMedia >= containerRatio) {
-    return {
-      widthPct: (safeMedia / containerRatio) * 100,
-      heightPct: 100,
-    };
-  }
-  return {
-    widthPct: 100,
-    heightPct: (containerRatio / safeMedia) * 100,
-  };
-}
-
-/**
- * Clamps pan offsets (%) so the scaled media always covers the container edges.
- */
-export function clampCrop(
-  crop: MediaCrop,
-  mediaRatio = CARD_ASPECT_RATIO,
-  containerRatio = CARD_ASPECT_RATIO
-): MediaCrop {
-  const zoom = Math.min(3, Math.max(1, Number.isFinite(crop.zoom) ? crop.zoom : 1));
-  const { widthPct, heightPct } = getCoverBoxPercent(mediaRatio, containerRatio);
-  const maxX = Math.max(0, (widthPct * zoom - 100) / 2);
-  const maxY = Math.max(0, (heightPct * zoom - 100) / 2);
-
-  return {
-    zoom,
-    offsetX: Math.min(maxX, Math.max(-maxX, crop.offsetX || 0)),
-    offsetY: Math.min(maxY, Math.max(-maxY, crop.offsetY || 0)),
-  };
-}
-
-export function getCropStyles(
-  crop?: MediaCrop,
-  mediaRatio = CARD_ASPECT_RATIO,
-  containerRatio = CARD_ASPECT_RATIO
-): { wrapperStyle: CSSProperties; mediaStyle: CSSProperties } {
-  const safeCrop = clampCrop(crop ?? DEFAULT_CROP, mediaRatio, containerRatio);
-  const { widthPct, heightPct } = getCoverBoxPercent(mediaRatio, containerRatio);
-
-  return {
-    wrapperStyle: {
-      transform: `translate(${safeCrop.offsetX}%, ${safeCrop.offsetY}%) scale(${safeCrop.zoom})`,
-      transformOrigin: '50% 50%',
-    },
-    mediaStyle: {
-      position: 'absolute',
-      left: '50%',
-      top: '50%',
-      width: `${widthPct}%`,
-      height: `${heightPct}%`,
-      maxWidth: 'none',
-      maxHeight: 'none',
-      transform: 'translate(-50%, -50%)',
-    },
-  };
-}
-
 export interface CapturedVideoFrame {
   dataUrl: string;
   duration: number;
-  aspectRatio: number;
+}
+
+/**
+ * Probes a video File or URL for its total duration.
+ */
+export function probeVideoDuration(source: File | string): Promise<number> {
+  return new Promise((resolve) => {
+    const isFile = typeof source !== 'string';
+    const objectUrl = isFile ? URL.createObjectURL(source) : null;
+    const video = document.createElement('video');
+    video.preload = 'metadata';
+    video.muted = true;
+    video.playsInline = true;
+    video.src = objectUrl ?? (source as string);
+
+    const finish = (dur: number) => {
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+      video.removeAttribute('src');
+      video.load();
+      resolve(Number.isFinite(dur) && dur > 0 ? dur : 0);
+    };
+
+    video.onloadedmetadata = () => finish(video.duration);
+    video.onerror = () => finish(0);
+  });
 }
 
 /**
  * Captures a JPEG base64 frame from a video File or URL at `timeSeconds`.
- * Falls back cleanly if remote CORS blocks canvas pixel extraction.
+ * If `timeSeconds` is undefined, defaults to the midpoint of the video.
  */
 export function captureVideoFrameAt(
   source: File | string,
-  timeSeconds = 0.5
+  timeSeconds?: number
 ): Promise<CapturedVideoFrame> {
   return new Promise((resolve, reject) => {
     const isFile = typeof source !== 'string';
@@ -246,16 +188,15 @@ export function captureVideoFrameAt(
       const duration =
         Number.isFinite(video.duration) && video.duration > 0
           ? video.duration
-          : 1;
-      const clampedTime = Math.min(
-        Math.max(0, timeSeconds),
-        Math.max(0, duration - 0.05)
-      );
+          : 0;
+      const target =
+        timeSeconds !== undefined ? timeSeconds : duration > 0 ? duration / 2 : 0.5;
+      const clampedTime =
+        duration > 0
+          ? Math.min(Math.max(0, target), Math.max(0, duration - 0.05))
+          : Math.max(0, target);
       try {
-        video.currentTime =
-          duration < 0.5 && timeSeconds === 0.5
-            ? Math.min(0.25, duration * 0.5)
-            : clampedTime;
+        video.currentTime = clampedTime;
       } catch {
         fail();
       }
@@ -266,7 +207,6 @@ export function captureVideoFrameAt(
       try {
         const width = video.videoWidth || 480;
         const height = video.videoHeight || 600;
-        const aspectRatio = width / height;
         const maxDim = 720;
         const scale = Math.min(1, maxDim / Math.max(width, height));
         const canvas = document.createElement('canvas');
@@ -284,7 +224,6 @@ export function captureVideoFrameAt(
         resolve({
           dataUrl,
           duration: Number.isFinite(video.duration) ? video.duration : 0,
-          aspectRatio,
         });
       } catch {
         fail('CORS blocked canvas capture');
@@ -298,7 +237,7 @@ export function captureVideoFrameAt(
  */
 export function captureGifFirstFrame(
   source: File | string
-): Promise<{ dataUrl: string; aspectRatio: number }> {
+): Promise<{ dataUrl: string }> {
   return new Promise((resolve, reject) => {
     const isFile = typeof source !== 'string';
     const objectUrl = isFile ? URL.createObjectURL(source) : null;
@@ -316,7 +255,6 @@ export function captureGifFirstFrame(
       try {
         const width = img.naturalWidth || 480;
         const height = img.naturalHeight || 600;
-        const aspectRatio = width / height;
         const maxDim = 720;
         const scale = Math.min(1, maxDim / Math.max(width, height));
         const canvas = document.createElement('canvas');
@@ -331,7 +269,7 @@ export function captureGifFirstFrame(
         ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
         const dataUrl = canvas.toDataURL('image/jpeg', 0.86);
         cleanup();
-        resolve({ dataUrl, aspectRatio });
+        resolve({ dataUrl });
       } catch {
         cleanup();
         reject(new Error('CORS blocked GIF frame capture'));
@@ -354,8 +292,6 @@ export type ParsedMediaLink =
       embedUrl: string;
       poster: string;
       fallbackPoster?: string;
-      aspectRatio: number;
-      supportsOEmbed: boolean;
     }
   | {
       kind: 'direct';
@@ -426,16 +362,18 @@ export function parseMediaLink(rawUrl: string): ParsedMediaLink | null {
         embedUrl: `https://www.youtube-nocookie.com/embed/${videoId}`,
         poster: `https://img.youtube.com/vi/${videoId}/maxresdefault.jpg`,
         fallbackPoster: `https://img.youtube.com/vi/${videoId}/hqdefault.jpg`,
-        aspectRatio: isShort ? 9 / 16 : 16 / 9,
-        supportsOEmbed: false,
       };
     }
     return null;
   }
 
-  // TikTok (tiktok.com/@user/video/ID)
-  if (host === 'tiktok.com' || host === 'm.tiktok.com') {
-    const match = pathname.match(/^\/@[^/]+\/video\/(\d+)/);
+  // TikTok (tiktok.com/@user/video/ID or short links vm.tiktok.com / tiktok.com/t/...)
+  if (
+    host === 'tiktok.com' ||
+    host === 'm.tiktok.com' ||
+    host === 'vm.tiktok.com'
+  ) {
+    const match = pathname.match(/\/video\/(\d+)/);
     if (match?.[1]) {
       const id = match[1];
       return {
@@ -445,8 +383,16 @@ export function parseMediaLink(rawUrl: string): ParsedMediaLink | null {
         url: parsed.toString(),
         embedUrl: `https://www.tiktok.com/player/v1/${id}?loop=1&controls=1`,
         poster: '',
-        aspectRatio: 9 / 16,
-        supportsOEmbed: true,
+      };
+    }
+    if (pathname.startsWith('/t/') || host === 'vm.tiktok.com') {
+      return {
+        kind: 'embed',
+        platform: 'tiktok',
+        label: 'TikTok',
+        url: parsed.toString(),
+        embedUrl: '',
+        poster: '',
       };
     }
     return null;
@@ -465,8 +411,6 @@ export function parseMediaLink(rawUrl: string): ParsedMediaLink | null {
         url: parsed.toString(),
         embedUrl: `https://www.instagram.com/${kind}/${code}/embed`,
         poster: '',
-        aspectRatio: kind === 'reel' ? 9 / 16 : 4 / 5,
-        supportsOEmbed: true,
       };
     }
     return null;
@@ -475,47 +419,104 @@ export function parseMediaLink(rawUrl: string): ParsedMediaLink | null {
   return null;
 }
 
-export async function fetchOEmbedThumbnail(
-  platform: EmbedPlatform,
-  url: string
-): Promise<string | null> {
-  if (platform === 'youtube') return null;
-
-  const endpoint =
-    platform === 'tiktok'
-      ? `https://www.tiktok.com/oembed?url=${encodeURIComponent(url)}`
-      : `https://api.instagram.com/oembed/?url=${encodeURIComponent(url)}`;
-
-  try {
-    const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), 3500);
-    const res = await fetch(endpoint, { signal: controller.signal });
-    window.clearTimeout(timer);
-    if (!res.ok) return null;
-    const data = (await res.json()) as { thumbnail_url?: string };
-    return typeof data.thumbnail_url === 'string' && data.thumbnail_url
-      ? data.thumbnail_url
-      : null;
-  } catch {
-    return null;
-  }
+export interface SocialMediaExtract {
+  thumbnailUrl: string | null;
+  directVideoUrl: string | null;
 }
 
-export function buildEmbedUrl(
+/**
+ * Queries TikTok oEmbed and/or Microlink (with video=true) to obtain a clean,
+ * UI-free thumbnail URL and direct MP4 stream when available.
+ */
+export async function fetchCleanSocialMedia(
   platform: EmbedPlatform,
+  url: string
+): Promise<SocialMediaExtract> {
+  if (platform === 'youtube') {
+    return { thumbnailUrl: null, directVideoUrl: null };
+  }
+
+  const encoded = encodeURIComponent(url);
+  let thumbnailUrl: string | null = null;
+  let directVideoUrl: string | null = null;
+
+  const fetchJson = async (endpoint: string) => {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 4500);
+    try {
+      const res = await fetch(endpoint, { signal: controller.signal });
+      if (!res.ok) return null;
+      return await res.json();
+    } catch {
+      return null;
+    } finally {
+      window.clearTimeout(timer);
+    }
+  };
+
+  if (platform === 'tiktok') {
+    const [oembedData, microlinkData] = await Promise.all([
+      fetchJson(`https://www.tiktok.com/oembed?url=${encoded}`),
+      fetchJson(`https://api.microlink.io?url=${encoded}&video=true`),
+    ]);
+
+    if (
+      microlinkData?.status === 'success' &&
+      microlinkData?.data?.video?.url
+    ) {
+      directVideoUrl = microlinkData.data.video.url as string;
+    }
+
+    if (typeof oembedData?.thumbnail_url === 'string' && oembedData.thumbnail_url) {
+      thumbnailUrl = oembedData.thumbnail_url;
+    } else if (
+      microlinkData?.status === 'success' &&
+      typeof microlinkData?.data?.image?.url === 'string'
+    ) {
+      thumbnailUrl = microlinkData.data.image.url;
+    }
+
+    return { thumbnailUrl, directVideoUrl };
+  }
+
+  // Instagram -> Microlink
+  const microlinkData = await fetchJson(
+    `https://api.microlink.io?url=${encoded}&video=true`
+  );
+  if (microlinkData?.status === 'success') {
+    if (typeof microlinkData?.data?.video?.url === 'string') {
+      directVideoUrl = microlinkData.data.video.url;
+    }
+    if (typeof microlinkData?.data?.image?.url === 'string') {
+      thumbnailUrl = microlinkData.data.image.url;
+    }
+  }
+
+  return { thumbnailUrl, directVideoUrl };
+}
+
+/**
+ * Builds YouTube chromeless embed URL with start/end trim parameters (whole seconds).
+ */
+export function buildYouTubeEmbedUrl(
   baseUrl: string,
-  trim?: MediaTrim,
+  startTime?: number,
+  endTime?: number,
   autoplay = false
 ): string {
-  if (platform !== 'youtube') return baseUrl;
-
   try {
     const url = new URL(baseUrl);
-    if (trim?.start !== undefined && trim.start > 0) {
-      url.searchParams.set('start', String(Math.floor(trim.start)));
+    url.searchParams.set('controls', '0');
+    url.searchParams.set('modestbranding', '1');
+    url.searchParams.set('rel', '0');
+    url.searchParams.set('iv_load_policy', '3');
+    url.searchParams.set('disablekb', '1');
+
+    if (startTime !== undefined && startTime > 0) {
+      url.searchParams.set('start', String(Math.floor(startTime)));
     }
-    if (trim?.end !== undefined && trim.end > 0) {
-      url.searchParams.set('end', String(Math.floor(trim.end)));
+    if (endTime !== undefined && endTime > 0) {
+      url.searchParams.set('end', String(Math.floor(endTime)));
     }
     if (autoplay) {
       url.searchParams.set('autoplay', '1');
@@ -578,8 +579,12 @@ export function formatItemsForJsonExport(items: EffectItem[]): string {
             item.media.poster.startsWith('data:')
               ? fileName
               : item.media.poster,
-          ...(item.media.crop ? { crop: item.media.crop } : {}),
-          ...(item.media.trim ? { trim: item.media.trim } : {}),
+          ...(item.media.startTime !== undefined
+            ? { startTime: item.media.startTime }
+            : {}),
+          ...(item.media.endTime !== undefined
+            ? { endTime: item.media.endTime }
+            : {}),
         },
       };
     }
@@ -601,8 +606,15 @@ export function formatItemsForJsonExport(items: EffectItem[]): string {
         url: item.media.url,
         embedUrl: item.media.embedUrl,
         poster: posterValue,
-        ...(item.media.crop ? { crop: item.media.crop } : {}),
-        ...(item.media.trim ? { trim: item.media.trim } : {}),
+        ...(item.media.directVideoUrl
+          ? { directVideoUrl: item.media.directVideoUrl }
+          : {}),
+        ...(item.media.startTime !== undefined
+          ? { startTime: item.media.startTime }
+          : {}),
+        ...(item.media.endTime !== undefined
+          ? { endTime: item.media.endTime }
+          : {}),
       },
     };
   });

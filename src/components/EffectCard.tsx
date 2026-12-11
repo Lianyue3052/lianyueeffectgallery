@@ -2,13 +2,7 @@ import { useEffect, useRef, useState, type MouseEvent } from 'react';
 import { motion, useReducedMotion } from 'motion/react';
 import { Scissors } from 'lucide-react';
 import type { EffectItem } from '../types';
-import {
-  buildEmbedUrl,
-  CARD_ASPECT_RATIO,
-  getCropStyles,
-  getPlatformLabel,
-  useResolvedMediaUrl,
-} from '../lib/mediaUtils';
+import { getPlatformLabel, useResolvedMediaUrl } from '../lib/mediaUtils';
 
 interface EffectCardProps {
   item: EffectItem;
@@ -37,9 +31,6 @@ export function EffectCard({
   const [isTouchViewport, setIsTouchViewport] = useState(false);
   const [videoReady, setVideoReady] = useState(false);
   const [posterError, setPosterError] = useState(false);
-  const [measuredRatio, setMeasuredRatio] = useState<number>(
-    item.media.aspectRatio ?? CARD_ASPECT_RATIO
-  );
   const [youtubeFallback, setYoutubeFallback] = useState<string | null>(null);
 
   const primaryEffect = item.effects[0] ?? '';
@@ -59,11 +50,22 @@ export function EffectCard({
     hasEnteredNearView
   );
 
+  // Chromeless playable video URL (uploaded video, direct video link, or Microlink direct stream)
+  const playableVideoSrc =
+    item.media.kind === 'upload' && item.media.type === 'video'
+      ? resolvedUploadSrc
+      : item.media.kind === 'embed' && item.media.directVideoUrl
+        ? item.media.directVideoUrl
+        : null;
+
+  const isPlayableGif =
+    item.media.kind === 'upload' && item.media.type === 'gif';
+
   useEffect(() => {
     setYoutubeFallback(null);
     setPosterError(false);
-    setMeasuredRatio(item.media.aspectRatio ?? CARD_ASPECT_RATIO);
-  }, [item.id, item.media.poster, item.media.aspectRatio]);
+    setVideoReady(false);
+  }, [item.id, item.media.poster, playableVideoSrc]);
 
   // Detect coarse pointer / non-hover devices so mobile auto-plays visible clips
   useEffect(() => {
@@ -108,8 +110,7 @@ export function EffectCard({
   }, []);
 
   const shouldPlay =
-    item.media.kind === 'upload' &&
-    (item.media.type === 'video' || item.media.type === 'gif') &&
+    (Boolean(playableVideoSrc) || isPlayableGif) &&
     !isModalOpen &&
     !shouldReduceMotion &&
     isInView &&
@@ -118,18 +119,18 @@ export function EffectCard({
   // Enforce Start / End trim loop and playback on hover/in-view
   useEffect(() => {
     const video = videoRef.current;
-    if (
-      !video ||
-      item.media.kind !== 'upload' ||
-      item.media.type !== 'video' ||
-      !resolvedUploadSrc
-    ) {
+    if (!video || !playableVideoSrc) {
       return;
     }
 
-    const trim = item.media.trim;
-    const start = trim?.start !== undefined && trim.start >= 0 ? trim.start : 0;
-    const end = trim?.end !== undefined && trim.end > start ? trim.end : undefined;
+    const start =
+      item.media.startTime !== undefined && item.media.startTime >= 0
+        ? item.media.startTime
+        : 0;
+    const end =
+      item.media.endTime !== undefined && item.media.endTime > start
+        ? item.media.endTime
+        : undefined;
 
     const handleTimeUpdate = () => {
       if (end !== undefined && video.currentTime >= end) {
@@ -142,7 +143,10 @@ export function EffectCard({
     video.addEventListener('timeupdate', handleTimeUpdate);
 
     if (shouldPlay) {
-      if (start > 0 && video.currentTime < start) {
+      if (
+        (start > 0 && video.currentTime < start) ||
+        (end !== undefined && video.currentTime >= end)
+      ) {
         try {
           video.currentTime = start;
         } catch {
@@ -162,14 +166,7 @@ export function EffectCard({
     return () => {
       video.removeEventListener('timeupdate', handleTimeUpdate);
     };
-  }, [shouldPlay, item.media, resolvedUploadSrc]);
-
-  const mediaAspectRatio = item.media.aspectRatio ?? measuredRatio;
-  const { wrapperStyle, mediaStyle } = getCropStyles(
-    item.media.crop,
-    mediaAspectRatio,
-    CARD_ASPECT_RATIO
-  );
+  }, [shouldPlay, item.media.startTime, item.media.endTime, playableVideoSrc]);
 
   const cardVariants = {
     hidden: shouldReduceMotion ? { opacity: 0 } : { opacity: 0, y: 8 },
@@ -196,10 +193,6 @@ export function EffectCard({
       setYoutubeFallback(
         effectivePosterUrl.replace('maxresdefault.jpg', 'hqdefault.jpg')
       );
-      return;
-    }
-    if (!item.media.aspectRatio && img.naturalWidth && img.naturalHeight) {
-      setMeasuredRatio(img.naturalWidth / img.naturalHeight);
     }
   };
 
@@ -216,11 +209,6 @@ export function EffectCard({
     }
     setPosterError(true);
   };
-
-  const showLiveEmbedInCard =
-    item.media.kind === 'embed' &&
-    hasEnteredNearView &&
-    (!effectivePosterUrl || posterError);
 
   return (
     <motion.article
@@ -254,92 +242,68 @@ export function EffectCard({
           transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
           className="relative aspect-[4/5] w-full overflow-hidden rounded-[4px] border border-[#1C1C1C] bg-[#080808]"
         >
-          <div className="absolute inset-0" style={wrapperStyle}>
-            {/* Cropped poster thumbnail */}
-            {effectivePosterUrl && !posterError ? (
+          {/* Clean UI-free centered poster thumbnail (never renders raw TikTok/IG iframe) */}
+          {effectivePosterUrl && !posterError ? (
+            <img
+              src={effectivePosterUrl}
+              alt={`${item.title}${primaryEffect ? ` (${primaryEffect})` : ''} preview`}
+              loading="lazy"
+              referrerPolicy="no-referrer"
+              onLoad={handlePosterLoad}
+              onError={handlePosterError}
+              className="h-full w-full object-cover"
+            />
+          ) : (
+            <div className="h-full w-full flex flex-col justify-between p-4 bg-[#0D0D0D] text-[#8A8A8A]">
+              <span className="text-[12px]">{item.section}</span>
+              <span className="text-[14px] font-medium text-[#F2F2F2]">
+                {item.title}
+              </span>
+            </div>
+          )}
+
+          {/* Lazy-loaded chromeless looping video (uploaded, direct, or social MP4) */}
+          {playableVideoSrc && hasEnteredNearView && (
+            <video
+              ref={videoRef}
+              src={playableVideoSrc}
+              poster={effectivePosterUrl && !posterError ? effectivePosterUrl : undefined}
+              muted
+              loop
+              playsInline
+              preload="metadata"
+              aria-hidden="true"
+              onLoadedMetadata={(e) => {
+                const v = e.currentTarget;
+                const start = item.media.startTime;
+                if (start && start > 0 && start < (v.duration || Infinity)) {
+                  v.currentTime = start;
+                }
+              }}
+              onCanPlay={() => setVideoReady(true)}
+              className={`absolute inset-0 h-full w-full object-cover transition-opacity duration-200 ${
+                (shouldPlay || (!effectivePosterUrl || posterError)) && videoReady
+                  ? 'opacity-100'
+                  : 'opacity-0'
+              }`}
+            />
+          )}
+
+          {/* Lazy-loaded animated GIF on hover / in-view */}
+          {isPlayableGif &&
+            hasEnteredNearView &&
+            shouldPlay &&
+            resolvedUploadSrc && (
               <img
-                src={effectivePosterUrl}
-                alt={`${item.title}${primaryEffect ? ` (${primaryEffect})` : ''} preview`}
+                src={resolvedUploadSrc}
+                alt={`${item.title} animated preview`}
                 loading="lazy"
                 referrerPolicy="no-referrer"
-                onLoad={handlePosterLoad}
-                onError={handlePosterError}
-                style={mediaStyle}
-                className="object-cover"
+                className="absolute inset-0 h-full w-full object-cover"
               />
-            ) : showLiveEmbedInCard && item.media.kind === 'embed' ? (
-              <iframe
-                title={`${item.title} ${getPlatformLabel(item.media.platform)} preview`}
-                src={buildEmbedUrl(
-                  item.media.platform,
-                  item.media.embedUrl,
-                  item.media.trim,
-                  false
-                )}
-                loading="lazy"
-                allow="autoplay; encrypted-media; picture-in-picture; fullscreen"
-                style={mediaStyle}
-                className="border-0 pointer-events-none"
-              />
-            ) : (
-              <div className="h-full w-full flex flex-col justify-between p-4 bg-[#0D0D0D] text-[#8A8A8A]">
-                <span className="text-[12px]">{item.section}</span>
-                <span className="text-[14px] font-medium text-[#F2F2F2]">
-                  {item.title}
-                </span>
-              </div>
             )}
 
-            {/* Lazy-loaded cropped looping video on hover / in-view */}
-            {item.media.kind === 'upload' &&
-              item.media.type === 'video' &&
-              hasEnteredNearView &&
-              resolvedUploadSrc && (
-                <video
-                  ref={videoRef}
-                  src={resolvedUploadSrc}
-                  poster={effectivePosterUrl ?? undefined}
-                  muted
-                  loop
-                  playsInline
-                  preload="metadata"
-                  aria-hidden="true"
-                  onLoadedMetadata={(e) => {
-                    const v = e.currentTarget;
-                    if (!item.media.aspectRatio && v.videoWidth && v.videoHeight) {
-                      setMeasuredRatio(v.videoWidth / v.videoHeight);
-                    }
-                    const start = item.media.trim?.start;
-                    if (start && start > 0 && start < (v.duration || Infinity)) {
-                      v.currentTime = start;
-                    }
-                  }}
-                  onCanPlay={() => setVideoReady(true)}
-                  style={mediaStyle}
-                  className={`object-cover transition-opacity duration-200 ${
-                    shouldPlay && videoReady ? 'opacity-100' : 'opacity-0'
-                  }`}
-                />
-              )}
-
-            {/* Lazy-loaded cropped animated GIF on hover / in-view */}
-            {item.media.kind === 'upload' &&
-              item.media.type === 'gif' &&
-              hasEnteredNearView &&
-              shouldPlay &&
-              resolvedUploadSrc && (
-                <img
-                  src={resolvedUploadSrc}
-                  alt={`${item.title} animated preview`}
-                  loading="lazy"
-                  referrerPolicy="no-referrer"
-                  style={mediaStyle}
-                  className="object-cover"
-                />
-              )}
-          </div>
-
-          {/* Platform label on hover for embeds */}
+          {/* Subtle platform label on hover for link cards */}
           {item.media.kind === 'embed' && (
             <span
               className={`pointer-events-none absolute bottom-2.5 right-2.5 rounded-[4px] border border-[#1C1C1C] bg-black/85 px-2 py-0.5 text-[11px] text-[#F2F2F2] transition-opacity duration-150 ${

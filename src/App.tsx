@@ -7,6 +7,7 @@ import {
   useReducedMotion,
 } from 'motion/react';
 import { Plus } from 'lucide-react';
+import Lenis from 'lenis';
 import { EFFECTS_DATA, SECTIONS } from './data.js';
 import type { EffectItem, SectionName } from './types';
 import { toTitleCase } from './lib/mediaUtils';
@@ -22,13 +23,62 @@ const STORAGE_KEY_V2 = 'edit-gallery-items-v2';
 const LEGACY_STORAGE_KEY_V1 = 'edit-gallery-user-items-v1';
 
 function sanitizeItem(raw: Partial<EffectItem> & { id: string }): EffectItem {
+  const rawMedia = raw.media as Record<string, unknown> | undefined;
+  let media = raw.media!;
+
+  if (rawMedia) {
+    const legacyTrim = rawMedia.trim as
+      | { start?: number; end?: number }
+      | undefined;
+    const startTime =
+      typeof rawMedia.startTime === 'number'
+        ? rawMedia.startTime
+        : typeof legacyTrim?.start === 'number'
+          ? legacyTrim.start
+          : undefined;
+    const endTime =
+      typeof rawMedia.endTime === 'number'
+        ? rawMedia.endTime
+        : typeof legacyTrim?.end === 'number'
+          ? legacyTrim.end
+          : undefined;
+
+    if (rawMedia.kind === 'upload') {
+      media = {
+        kind: 'upload',
+        type: rawMedia.type as 'image' | 'gif' | 'video',
+        key: String(rawMedia.key ?? ''),
+        poster: String(rawMedia.poster ?? ''),
+        ...(rawMedia.fileName ? { fileName: String(rawMedia.fileName) } : {}),
+        ...(startTime !== undefined ? { startTime } : {}),
+        ...(endTime !== undefined ? { endTime } : {}),
+      };
+    } else if (rawMedia.kind === 'embed') {
+      media = {
+        kind: 'embed',
+        platform: rawMedia.platform as 'youtube' | 'tiktok' | 'instagram',
+        url: String(rawMedia.url ?? ''),
+        embedUrl: String(rawMedia.embedUrl ?? ''),
+        poster: String(rawMedia.poster ?? ''),
+        ...(rawMedia.directVideoUrl
+          ? { directVideoUrl: String(rawMedia.directVideoUrl) }
+          : {}),
+        ...(rawMedia.coverFileName
+          ? { coverFileName: String(rawMedia.coverFileName) }
+          : {}),
+        ...(startTime !== undefined ? { startTime } : {}),
+        ...(endTime !== undefined ? { endTime } : {}),
+      };
+    }
+  }
+
   return {
     id: raw.id,
     section: toTitleCase(raw.section || SECTIONS[0]),
     title: raw.title || 'Untitled',
     effects: Array.isArray(raw.effects) ? raw.effects : [],
     description: raw.description || '',
-    media: raw.media!,
+    media,
   };
 }
 
@@ -60,6 +110,7 @@ export default function App() {
   const shouldReduceMotion = useReducedMotion();
   const gridRef = useRef<HTMLElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const lenisRef = useRef<Lenis | null>(null);
 
   const [items, setItems] = useState<EffectItem[]>(() => loadInitialItems());
   const [activeSection, setActiveSection] = useState<SectionName>(
@@ -82,78 +133,46 @@ export default function App() {
     }
   }, [items]);
 
-  // Smooth inertia/momentum wheel scrolling across the page
+  // Lenis buttery inertia scrolling
   useEffect(() => {
-    if (shouldReduceMotion || isAnyModalOpen) return;
+    if (shouldReduceMotion) {
+      lenisRef.current = null;
+      return;
+    }
 
-    let currentY = window.scrollY;
-    let targetY = window.scrollY;
-    let rafId: number | null = null;
-    let isAnimating = false;
+    const lenis = new Lenis({
+      lerp: 0.085,
+      duration: 1.1,
+      smoothWheel: true,
+      wheelMultiplier: 1,
+      prevent: (node) => Boolean(node.closest('[role="dialog"]')),
+    });
+    lenisRef.current = lenis;
 
-    const getMaxScroll = () =>
-      Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
-
-    const step = () => {
-      const diff = targetY - currentY;
-      if (Math.abs(diff) < 0.5) {
-        currentY = targetY;
-        window.scrollTo({ top: currentY, behavior: 'auto' });
-        isAnimating = false;
-        rafId = null;
-        return;
-      }
-
-      currentY += diff * 0.16;
-      window.scrollTo({ top: currentY, behavior: 'auto' });
-      rafId = window.requestAnimationFrame(step);
+    let rafId = 0;
+    const raf = (time: number) => {
+      lenis.raf(time);
+      rafId = window.requestAnimationFrame(raf);
     };
-
-    const handleWheel = (event: WheelEvent) => {
-      if (event.ctrlKey || event.metaKey) return;
-
-      const target = event.target as HTMLElement | null;
-      if (target?.closest('[role="dialog"]')) return;
-
-      // Preserve horizontal scroll inside overflowing chip/nav containers
-      if (Math.abs(event.deltaX) > Math.abs(event.deltaY)) return;
-
-      const deltaMultiplier =
-        event.deltaMode === 1 ? 32 : event.deltaMode === 2 ? window.innerHeight : 1;
-      const deltaY = event.deltaY * deltaMultiplier;
-      if (deltaY === 0) return;
-
-      event.preventDefault();
-
-      if (!isAnimating) {
-        currentY = window.scrollY;
-        targetY = window.scrollY;
-      }
-
-      targetY = Math.max(0, Math.min(getMaxScroll(), targetY + deltaY));
-
-      if (!isAnimating) {
-        isAnimating = true;
-        rafId = window.requestAnimationFrame(step);
-      }
-    };
-
-    const handleNativeScroll = () => {
-      if (!isAnimating) {
-        currentY = window.scrollY;
-        targetY = window.scrollY;
-      }
-    };
-
-    window.addEventListener('wheel', handleWheel, { passive: false });
-    window.addEventListener('scroll', handleNativeScroll, { passive: true });
+    rafId = window.requestAnimationFrame(raf);
 
     return () => {
-      window.removeEventListener('wheel', handleWheel);
-      window.removeEventListener('scroll', handleNativeScroll);
-      if (rafId !== null) window.cancelAnimationFrame(rafId);
+      window.cancelAnimationFrame(rafId);
+      lenis.destroy();
+      lenisRef.current = null;
     };
-  }, [shouldReduceMotion, isAnyModalOpen]);
+  }, [shouldReduceMotion]);
+
+  // Pause Lenis background scrolling whenever a modal or lightbox is open
+  useEffect(() => {
+    const lenis = lenisRef.current;
+    if (!lenis) return;
+    if (isAnyModalOpen) {
+      lenis.stop();
+    } else {
+      lenis.start();
+    }
+  }, [isAnyModalOpen]);
 
   // Dynamically sync filter tabs with all unique Section names in the gallery
   const sections = useMemo(() => {
@@ -208,17 +227,20 @@ export default function App() {
   };
 
   const handleScrollTop = useCallback(() => {
-    window.scrollTo({
-      top: 0,
-      behavior: shouldReduceMotion ? 'auto' : 'smooth',
-    });
+    if (lenisRef.current && !shouldReduceMotion) {
+      lenisRef.current.scrollTo(0);
+    } else {
+      window.scrollTo({ top: 0, behavior: 'auto' });
+    }
   }, [shouldReduceMotion]);
 
   const handleSearchSubmit = () => {
-    gridRef.current?.scrollIntoView({
-      behavior: shouldReduceMotion ? 'auto' : 'smooth',
-      block: 'start',
-    });
+    if (!gridRef.current) return;
+    if (lenisRef.current && !shouldReduceMotion) {
+      lenisRef.current.scrollTo(gridRef.current);
+    } else {
+      gridRef.current.scrollIntoView({ behavior: 'auto', block: 'start' });
+    }
   };
 
   const handleSaveEffect = (savedItem: EffectItem, isEditing: boolean) => {
@@ -271,10 +293,11 @@ export default function App() {
   }, []);
 
   const handleFocusSearch = useCallback(() => {
-    window.scrollTo({
-      top: 0,
-      behavior: shouldReduceMotion ? 'auto' : 'smooth',
-    });
+    if (lenisRef.current && !shouldReduceMotion) {
+      lenisRef.current.scrollTo(0);
+    } else {
+      window.scrollTo({ top: 0, behavior: 'auto' });
+    }
     window.setTimeout(() => {
       searchInputRef.current?.focus({ preventScroll: true });
     }, shouldReduceMotion ? 0 : 120);

@@ -3,9 +3,7 @@ import { motion, useReducedMotion } from 'motion/react';
 import { Check, Copy, ExternalLink, Scissors, X } from 'lucide-react';
 import type { EffectItem } from '../types';
 import {
-  buildEmbedUrl,
-  CARD_ASPECT_RATIO,
-  getCropStyles,
+  buildYouTubeEmbedUrl,
   getPlatformLabel,
   useResolvedMediaUrl,
 } from '../lib/mediaUtils';
@@ -20,17 +18,28 @@ export function EffectModal({ item, onClose }: EffectModalProps) {
   const [copied, setCopied] = useState(false);
   const closeButtonRef = useRef<HTMLButtonElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
-  const [measuredRatio, setMeasuredRatio] = useState<number>(
-    item.media.aspectRatio ?? CARD_ASPECT_RATIO
-  );
+  const [youtubeFallback, setYoutubeFallback] = useState<string | null>(null);
 
   const primaryEffect = item.effects[0] ?? '';
 
   const resolvedPosterUrl = useResolvedMediaUrl(item.media.poster, true);
+  const effectivePosterUrl = youtubeFallback ?? resolvedPosterUrl;
+
   const resolvedUploadSrc = useResolvedMediaUrl(
     item.media.kind === 'upload' ? item.media.key : undefined,
     item.media.kind === 'upload'
   );
+
+  const playableVideoSrc =
+    item.media.kind === 'upload' && item.media.type === 'video'
+      ? resolvedUploadSrc
+      : item.media.kind === 'embed' && item.media.directVideoUrl
+        ? item.media.directVideoUrl
+        : null;
+
+  useEffect(() => {
+    setYoutubeFallback(null);
+  }, [item.id]);
 
   useEffect(() => {
     const previousOverflow = document.body.style.overflow;
@@ -55,18 +64,18 @@ export function EffectModal({ item, onClose }: EffectModalProps) {
   // Enforce Start / End trim loop on HTML5 video playback inside lightbox
   useEffect(() => {
     const video = videoRef.current;
-    if (
-      !video ||
-      item.media.kind !== 'upload' ||
-      item.media.type !== 'video' ||
-      !resolvedUploadSrc
-    ) {
+    if (!video || !playableVideoSrc) {
       return;
     }
 
-    const trim = item.media.trim;
-    const start = trim?.start !== undefined && trim.start >= 0 ? trim.start : 0;
-    const end = trim?.end !== undefined && trim.end > start ? trim.end : undefined;
+    const start =
+      item.media.startTime !== undefined && item.media.startTime >= 0
+        ? item.media.startTime
+        : 0;
+    const end =
+      item.media.endTime !== undefined && item.media.endTime > start
+        ? item.media.endTime
+        : undefined;
 
     const handleLoaded = () => {
       if (start > 0 && start < (video.duration || Infinity)) {
@@ -89,7 +98,7 @@ export function EffectModal({ item, onClose }: EffectModalProps) {
       video.removeEventListener('loadedmetadata', handleLoaded);
       video.removeEventListener('timeupdate', handleTimeUpdate);
     };
-  }, [item.media, resolvedUploadSrc]);
+  }, [item.media.startTime, item.media.endTime, playableVideoSrc]);
 
   const handleCopyEffects = async () => {
     const text = item.effects.join(', ');
@@ -111,25 +120,12 @@ export function EffectModal({ item, onClose }: EffectModalProps) {
     }
   };
 
-  const isEmbed = item.media.kind === 'embed';
-  const hasCustomCrop = Boolean(
-    item.media.crop &&
-      (Math.abs(item.media.crop.zoom - 1) > 0.01 ||
-        Math.abs(item.media.crop.offsetX) > 0.1 ||
-        Math.abs(item.media.crop.offsetY) > 0.1)
-  );
-
-  // Match the card's 4:5 cropped framing when cropped/uploaded or YouTube landscape,
-  // and 9:16 for uncropped vertical embeds
-  const useFourFiveFrame =
-    !isEmbed || hasCustomCrop || (item.media.kind === 'embed' && item.media.platform === 'youtube');
-  const containerRatio = useFourFiveFrame ? CARD_ASPECT_RATIO : 9 / 16;
-  const mediaRatio = item.media.aspectRatio ?? measuredRatio;
-  const { wrapperStyle, mediaStyle } = getCropStyles(
-    item.media.crop,
-    mediaRatio,
-    containerRatio
-  );
+  const isYoutube =
+    item.media.kind === 'embed' && item.media.platform === 'youtube';
+  const isYoutubeShort =
+    isYoutube &&
+    item.media.kind === 'embed' &&
+    item.media.url.includes('/shorts/');
 
   return (
     <motion.div
@@ -148,7 +144,7 @@ export function EffectModal({ item, onClose }: EffectModalProps) {
         className="w-full max-w-[820px] max-h-[90vh] overflow-y-auto rounded-[4px] border border-[#1C1C1C] bg-[#070707] grid grid-cols-1 md:grid-cols-[minmax(0,1fr)_320px]"
       >
         {/* Media stage sharing layoutId with the grid card */}
-        <div className="flex flex-col bg-black">
+        <div className="flex flex-col justify-center bg-black">
           <motion.div
             layoutId={`card-media-${item.id}`}
             transition={
@@ -157,80 +153,79 @@ export function EffectModal({ item, onClose }: EffectModalProps) {
                 : { type: 'spring', stiffness: 320, damping: 32 }
             }
             className={`relative w-full overflow-hidden bg-black ${
-              useFourFiveFrame
-                ? 'aspect-[4/5] max-h-[80vh]'
-                : 'aspect-[9/16] max-h-[80vh] mx-auto'
+              isYoutube
+                ? isYoutubeShort
+                  ? 'aspect-[9/16] max-h-[80vh] mx-auto'
+                  : 'aspect-video my-auto'
+                : 'aspect-[4/5] max-h-[80vh]'
             }`}
           >
-            <div className="absolute inset-0" style={wrapperStyle}>
-              {item.media.kind === 'upload' && item.media.type === 'video' && (
-                <video
-                  ref={videoRef}
-                  src={resolvedUploadSrc ?? undefined}
-                  poster={resolvedPosterUrl ?? undefined}
-                  autoPlay
-                  muted
-                  loop
-                  playsInline
-                  onLoadedMetadata={(e) => {
-                    const v = e.currentTarget;
-                    if (!item.media.aspectRatio && v.videoWidth && v.videoHeight) {
-                      setMeasuredRatio(v.videoWidth / v.videoHeight);
-                    }
-                  }}
-                  style={mediaStyle}
-                  className="object-cover"
-                />
-              )}
+            {playableVideoSrc && (
+              <video
+                ref={videoRef}
+                src={playableVideoSrc}
+                poster={effectivePosterUrl ?? undefined}
+                autoPlay
+                muted
+                loop
+                playsInline
+                className="h-full w-full object-cover"
+              />
+            )}
 
-              {item.media.kind === 'upload' && item.media.type === 'gif' && (
+            {item.media.kind === 'upload' && item.media.type === 'gif' && (
+              <img
+                src={resolvedUploadSrc ?? effectivePosterUrl ?? undefined}
+                alt={`${item.title} — ${primaryEffect} animation`}
+                referrerPolicy="no-referrer"
+                className="h-full w-full object-cover"
+              />
+            )}
+
+            {item.media.kind === 'upload' && item.media.type === 'image' && (
+              <img
+                src={resolvedUploadSrc ?? effectivePosterUrl ?? undefined}
+                alt={`${item.title} — ${primaryEffect}`}
+                referrerPolicy="no-referrer"
+                className="h-full w-full object-cover"
+              />
+            )}
+
+            {isYoutube && item.media.kind === 'embed' && (
+              <iframe
+                title={`${item.title} YouTube player`}
+                src={buildYouTubeEmbedUrl(
+                  item.media.embedUrl,
+                  item.media.startTime,
+                  item.media.endTime,
+                  true
+                )}
+                loading="lazy"
+                allow="autoplay; encrypted-media; picture-in-picture; fullscreen"
+                className="h-full w-full border-0"
+              />
+            )}
+
+            {/* Clean cover for TikTok/Instagram links when no direct MP4 stream is available */}
+            {item.media.kind === 'embed' &&
+              !isYoutube &&
+              !playableVideoSrc &&
+              (effectivePosterUrl ? (
                 <img
-                  src={resolvedUploadSrc ?? resolvedPosterUrl ?? undefined}
-                  alt={`${item.title} — ${primaryEffect} animation`}
+                  src={effectivePosterUrl}
+                  alt={`${item.title} preview`}
                   referrerPolicy="no-referrer"
-                  onLoad={(e) => {
-                    const img = e.currentTarget;
-                    if (!item.media.aspectRatio && img.naturalWidth && img.naturalHeight) {
-                      setMeasuredRatio(img.naturalWidth / img.naturalHeight);
-                    }
-                  }}
-                  style={mediaStyle}
-                  className="object-cover"
+                  onError={() => setYoutubeFallback(null)}
+                  className="h-full w-full object-cover"
                 />
-              )}
-
-              {item.media.kind === 'upload' && item.media.type === 'image' && (
-                <img
-                  src={resolvedUploadSrc ?? resolvedPosterUrl ?? undefined}
-                  alt={`${item.title} — ${primaryEffect}`}
-                  referrerPolicy="no-referrer"
-                  onLoad={(e) => {
-                    const img = e.currentTarget;
-                    if (!item.media.aspectRatio && img.naturalWidth && img.naturalHeight) {
-                      setMeasuredRatio(img.naturalWidth / img.naturalHeight);
-                    }
-                  }}
-                  style={mediaStyle}
-                  className="object-cover"
-                />
-              )}
-
-              {item.media.kind === 'embed' && (
-                <iframe
-                  title={`${item.title} ${getPlatformLabel(item.media.platform)} embed`}
-                  src={buildEmbedUrl(
-                    item.media.platform,
-                    item.media.embedUrl,
-                    item.media.trim,
-                    true
-                  )}
-                  loading="lazy"
-                  allow="autoplay; encrypted-media; picture-in-picture; fullscreen"
-                  style={mediaStyle}
-                  className="border-0"
-                />
-              )}
-            </div>
+              ) : (
+                <div className="h-full w-full flex flex-col justify-between p-6 bg-[#0D0D0D] text-[#8A8A8A]">
+                  <span className="text-[12px]">{item.section}</span>
+                  <span className="text-[18px] font-medium text-[#F2F2F2]">
+                    {item.title}
+                  </span>
+                </div>
+              ))}
           </motion.div>
 
           {item.media.kind === 'embed' && (

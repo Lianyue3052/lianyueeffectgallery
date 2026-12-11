@@ -4,17 +4,6 @@ export type UploadMediaType = 'image' | 'gif' | 'video';
 
 export type EmbedPlatform = 'youtube' | 'tiktok' | 'instagram';
 
-export interface MediaCrop {
-  zoom: number;
-  offsetX: number;
-  offsetY: number;
-}
-
-export interface MediaTrim {
-  start?: number;
-  end?: number;
-}
-
 export type EffectMedia =
   | {
       kind: 'upload';
@@ -22,9 +11,8 @@ export type EffectMedia =
       key: string;
       poster: string;
       fileName?: string;
-      aspectRatio?: number;
-      crop?: MediaCrop;
-      trim?: MediaTrim;
+      startTime?: number;
+      endTime?: number;
     }
   | {
       kind: 'embed';
@@ -32,10 +20,10 @@ export type EffectMedia =
       url: string;
       embedUrl: string;
       poster: string;
+      directVideoUrl?: string;
       coverFileName?: string;
-      aspectRatio?: number;
-      crop?: MediaCrop;
-      trim?: MediaTrim;
+      startTime?: number;
+      endTime?: number;
     };
 
 export interface EffectItem {

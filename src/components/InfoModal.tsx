@@ -11,29 +11,25 @@ import { Check, Copy, Upload, X } from 'lucide-react';
 import type {
   EffectItem,
   EffectMedia,
-  MediaCrop,
-  MediaTrim,
   SectionName,
   UploadMediaType,
 } from '../types';
 import {
-  buildEmbedUrl,
   captureGifFirstFrame,
   captureVideoFrameAt,
-  CARD_ASPECT_RATIO,
   classifyUploadedFile,
-  DEFAULT_CROP,
-  fetchOEmbedThumbnail,
+  fetchCleanSocialMedia,
   formatItemsForJsonExport,
   isAcceptedCoverFile,
   MAX_UPLOAD_BYTES,
   parseMediaLink,
+  probeVideoDuration,
   saveMediaToIdb,
   toLiveTitleCase,
   toTitleCase,
   useResolvedMediaUrl,
 } from '../lib/mediaUtils';
-import { CropFrameEditor } from './CropFrameEditor';
+import { TrimFrameEditor } from './TrimFrameEditor';
 
 interface InfoModalProps {
   mode: 'about' | 'submit';
@@ -79,12 +75,12 @@ export function InfoModal({
       : 'upload'
   );
 
-  // Crop & trim state (shared across Upload and Link)
-  const [crop, setCrop] = useState<MediaCrop>(
-    () => editingItem?.media.crop ?? { ...DEFAULT_CROP }
+  // Shared duration trim state (startTime / endTime in seconds)
+  const [startTime, setStartTime] = useState<number | undefined>(
+    () => editingItem?.media.startTime
   );
-  const [trim, setTrim] = useState<MediaTrim>(
-    () => editingItem?.media.trim ?? {}
+  const [endTime, setEndTime] = useState<number | undefined>(
+    () => editingItem?.media.endTime
   );
 
   // Existing upload media (preserved in Edit Mode unless removed/replaced)
@@ -106,15 +102,21 @@ export function InfoModal({
   const [uploadFile, setUploadFile] = useState<File | null>(null);
   const [uploadType, setUploadType] = useState<UploadMediaType | null>(null);
   const [uploadPreviewUrl, setUploadPreviewUrl] = useState<string | null>(null);
-  const [uploadAspectRatio, setUploadAspectRatio] = useState<number>(
-    () => editingItem?.media.aspectRatio ?? CARD_ASPECT_RATIO
-  );
   const [uploadPosterDataUrl, setUploadPosterDataUrl] = useState<string | null>(
     () =>
-      editingItem?.media.kind === 'upload' ? editingItem.media.poster : null
+      editingItem?.media.kind === 'upload' && !initialIsDirectLink
+        ? editingItem.media.poster
+        : null
   );
   const [videoDuration, setVideoDuration] = useState<number>(0);
-  const [thumbTime, setThumbTime] = useState<number>(0.5);
+  const [thumbTime, setThumbTime] = useState<number>(0);
+  const hasManualUploadThumbRef = useRef<boolean>(
+    Boolean(
+      editingItem?.media.kind === 'upload' &&
+        !initialIsDirectLink &&
+        editingItem.media.poster
+    )
+  );
   const [uploadError, setUploadError] = useState<string | null>(null);
 
   // Link state
@@ -125,43 +127,65 @@ export function InfoModal({
     }
     return '';
   });
-  const [oEmbedPoster, setOEmbedPoster] = useState<string | null>(() =>
+  const [socialPoster, setSocialPoster] = useState<string | null>(() =>
     editingItem?.media.kind === 'embed' &&
     editingItem.media.platform !== 'youtube' &&
     editingItem.media.poster &&
-    !editingItem.media.poster.startsWith('idb:')
+    !editingItem.media.poster.startsWith('idb:') &&
+    !editingItem.media.poster.startsWith('data:')
       ? editingItem.media.poster
       : null
   );
-  const [oEmbedStatus, setOEmbedStatus] = useState<
-    'idle' | 'loading' | 'fetched' | 'blocked'
+  const [socialDirectVideoUrl, setSocialDirectVideoUrl] = useState<
+    string | null
+  >(() =>
+    editingItem?.media.kind === 'embed' && editingItem.media.directVideoUrl
+      ? editingItem.media.directVideoUrl
+      : null
+  );
+  const [socialStatus, setSocialStatus] = useState<
+    'idle' | 'loading' | 'fetched' | 'unavailable'
   >('idle');
   const [resolvedYoutubePoster, setResolvedYoutubePoster] = useState<
     string | null
-  >(null);
+  >(() =>
+    editingItem?.media.kind === 'embed' &&
+    editingItem.media.platform === 'youtube' &&
+    !editingItem.media.poster.startsWith('idb:') &&
+    !editingItem.media.poster.startsWith('data:')
+      ? editingItem.media.poster
+      : null
+  );
 
-  // Direct link media metadata
+  // Direct video / Microlink directVideoUrl metadata & frame capture
   const [directPosterDataUrl, setDirectPosterDataUrl] = useState<string | null>(
     () =>
       editingItem?.media.kind === 'upload' && initialIsDirectLink
         ? editingItem.media.poster
         : null
   );
-  const [directAspectRatio, setDirectAspectRatio] = useState<number>(
-    () => editingItem?.media.aspectRatio ?? CARD_ASPECT_RATIO
-  );
   const [directDuration, setDirectDuration] = useState<number>(0);
-  const [directThumbTime, setDirectThumbTime] = useState<number>(0.5);
+  const [directThumbTime, setDirectThumbTime] = useState<number>(0);
+  const [directCanScrub, setDirectCanScrub] = useState<boolean>(false);
+  const hasManualDirectThumbRef = useRef<boolean>(
+    Boolean(
+      editingItem?.media.kind === 'upload' &&
+        initialIsDirectLink &&
+        editingItem.media.poster
+    )
+  );
 
-  // Optional cover override for TikTok / Instagram
+  // Optional custom frame upload for social/embed links (or CORS-blocked direct video)
   const [existingCoverPoster, setExistingCoverPoster] = useState<{
     poster: string;
     coverFileName?: string;
   } | null>(() => {
     if (
       editingItem?.media.kind === 'embed' &&
-      editingItem.media.platform !== 'youtube' &&
-      editingItem.media.poster
+      editingItem.media.poster &&
+      (editingItem.media.poster.startsWith('idb:') ||
+        editingItem.media.poster.startsWith('data:') ||
+        editingItem.media.coverFileName)
     ) {
       return {
         poster: editingItem.media.poster,
@@ -178,6 +202,7 @@ export function InfoModal({
   const coverInputRef = useRef<HTMLInputElement>(null);
   const [coverFile, setCoverFile] = useState<File | null>(null);
   const [coverPreviewUrl, setCoverPreviewUrl] = useState<string | null>(null);
+  const [coverDataUrl, setCoverDataUrl] = useState<string | null>(null);
   const [coverError, setCoverError] = useState<string | null>(null);
 
   // Submit / Copy / Delete state
@@ -220,38 +245,72 @@ export function InfoModal({
     };
   }, [coverPreviewUrl]);
 
-  // Measure duration/aspect of existing upload video in Edit Mode
+  // Probe duration for existing upload video in Edit Mode
   useEffect(() => {
     if (!existingUploadMedia || !resolvedExistingUploadUrl) return;
-    if (existingUploadMedia.type === 'video') {
-      const v = document.createElement('video');
-      v.preload = 'metadata';
-      v.src = resolvedExistingUploadUrl;
-      v.onloadedmetadata = () => {
-        if (Number.isFinite(v.duration) && v.duration > 0) {
-          setVideoDuration(v.duration);
-        }
-        if (v.videoWidth && v.videoHeight) {
-          setUploadAspectRatio(v.videoWidth / v.videoHeight);
-        }
-      };
-    } else {
-      const img = new Image();
-      img.src = resolvedExistingUploadUrl;
-      img.onload = () => {
-        if (img.naturalWidth && img.naturalHeight) {
-          setUploadAspectRatio(img.naturalWidth / img.naturalHeight);
-        }
-      };
-    }
+    if (existingUploadMedia.type !== 'video') return;
+
+    let cancelled = false;
+    probeVideoDuration(resolvedExistingUploadUrl).then((dur) => {
+      if (cancelled || dur <= 0) return;
+      setVideoDuration(dur);
+      const effStart = startTime !== undefined ? Math.max(0, startTime) : 0;
+      const effEnd = endTime !== undefined ? Math.min(dur, endTime) : dur;
+      setThumbTime((effStart + effEnd) / 2);
+    });
+
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [existingUploadMedia, resolvedExistingUploadUrl]);
 
-  // Auto-fetch oEmbed or extract direct media thumbnail when parsedLink changes
+  // Re-capture midpoint thumbnail automatically for uploaded video when startTime/endTime changes
+  useEffect(() => {
+    if (mediaMode !== 'upload') return;
+    const activeType = uploadType ?? existingUploadMedia?.type;
+    const source = uploadFile ?? resolvedExistingUploadUrl;
+    if (activeType !== 'video' || !source || videoDuration <= 0) return;
+
+    const effStart =
+      startTime !== undefined ? Math.max(0, Math.min(startTime, videoDuration)) : 0;
+    const effEnd =
+      endTime !== undefined
+        ? Math.max(effStart, Math.min(endTime, videoDuration))
+        : videoDuration;
+    const midpoint = Number(((effStart + effEnd) / 2).toFixed(2));
+
+    if (hasManualUploadThumbRef.current) {
+      // Keep manual thumb if it stays within trimmed window
+      if (thumbTime >= effStart && thumbTime <= effEnd) {
+        return;
+      }
+    }
+
+    const timer = window.setTimeout(() => {
+      setThumbTime(midpoint);
+      captureVideoFrameAt(source, midpoint)
+        .then((res) => {
+          setUploadPosterDataUrl(res.dataUrl);
+        })
+        .catch(() => {
+          // Ignore transient capture failure
+        });
+    }, 140);
+
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mediaMode, startTime, endTime, videoDuration, uploadFile, resolvedExistingUploadUrl]);
+
+  // Auto-fetch clean social media or probe direct link media when parsedLink changes
   useEffect(() => {
     if (mediaMode !== 'link' || !parsedLink) {
-      setOEmbedStatus('idle');
-      setOEmbedPoster(null);
+      setSocialStatus('idle');
+      setSocialPoster(null);
+      setSocialDirectVideoUrl(null);
       setResolvedYoutubePoster(null);
+      setDirectDuration(0);
+      setDirectCanScrub(false);
       return;
     }
 
@@ -260,69 +319,97 @@ export function InfoModal({
     if (parsedLink.kind === 'embed') {
       if (parsedLink.platform === 'youtube') {
         setResolvedYoutubePoster(parsedLink.poster);
-        setOEmbedStatus('idle');
+        setSocialStatus('idle');
+        setSocialDirectVideoUrl(null);
+        setDirectDuration(0);
+        setDirectCanScrub(false);
         return;
       }
 
-      if (parsedLink.supportsOEmbed) {
-        setOEmbedStatus('loading');
-        fetchOEmbedThumbnail(parsedLink.platform, parsedLink.url).then(
-          (thumb) => {
+      // Skip refetch if editing existing item with same URL that already has data
+      const matchesInitial =
+        editingItem?.media.kind === 'embed' &&
+        editingItem.media.url === parsedLink.url &&
+        Boolean(socialPoster || socialDirectVideoUrl);
+
+      if (!matchesInitial) {
+        setSocialStatus('loading');
+        fetchCleanSocialMedia(parsedLink.platform, parsedLink.url).then(
+          async ({ thumbnailUrl, directVideoUrl }) => {
             if (cancelled) return;
-            if (thumb) {
-              setOEmbedPoster(thumb);
-              setOEmbedStatus('fetched');
+            setSocialPoster(thumbnailUrl);
+            setSocialDirectVideoUrl(directVideoUrl);
+
+            if (directVideoUrl) {
+              setSocialStatus('fetched');
+              const dur = await probeVideoDuration(directVideoUrl);
+              if (cancelled) return;
+              if (dur > 0) {
+                setDirectDuration(dur);
+                const effStart = startTime ?? 0;
+                const effEnd = endTime ?? dur;
+                const mid = (effStart + effEnd) / 2;
+                setDirectThumbTime(mid);
+                captureVideoFrameAt(directVideoUrl, mid)
+                  .then((res) => {
+                    if (cancelled) return;
+                    setDirectPosterDataUrl(res.dataUrl);
+                    setDirectCanScrub(true);
+                  })
+                  .catch(() => {
+                    if (!cancelled) setDirectCanScrub(false);
+                  });
+              }
             } else {
-              setOEmbedPoster(null);
-              setOEmbedStatus('blocked');
+              setSocialStatus(thumbnailUrl ? 'fetched' : 'unavailable');
             }
           }
         );
+      } else if (socialDirectVideoUrl) {
+        probeVideoDuration(socialDirectVideoUrl).then((dur) => {
+          if (cancelled || dur <= 0) return;
+          setDirectDuration(dur);
+          const effStart = startTime ?? 0;
+          const effEnd = endTime ?? dur;
+          setDirectThumbTime((effStart + effEnd) / 2);
+        });
       }
+
       return () => {
         cancelled = true;
       };
     }
 
-    // Direct .mp4 / .webm / .gif link
+    // Direct .mp4 / .webm / .gif URL
     if (parsedLink.mediaType === 'video') {
-      const probe = document.createElement('video');
-      probe.preload = 'metadata';
-      probe.src = parsedLink.url;
-      probe.onloadedmetadata = () => {
+      probeVideoDuration(parsedLink.url).then((dur) => {
         if (cancelled) return;
-        if (Number.isFinite(probe.duration) && probe.duration > 0) {
-          setDirectDuration(probe.duration);
-        }
-        if (probe.videoWidth && probe.videoHeight) {
-          setDirectAspectRatio(probe.videoWidth / probe.videoHeight);
-        }
-      };
+        if (dur > 0) {
+          setDirectDuration(dur);
+          const effStart = startTime ?? 0;
+          const effEnd = endTime ?? dur;
+          const mid = (effStart + effEnd) / 2;
+          setDirectThumbTime(mid);
 
-      captureVideoFrameAt(parsedLink.url, 0.5)
-        .then((res) => {
-          if (cancelled) return;
-          setDirectPosterDataUrl(res.dataUrl);
-          if (res.duration > 0) setDirectDuration(res.duration);
-          if (res.aspectRatio > 0) setDirectAspectRatio(res.aspectRatio);
-        })
-        .catch(() => {
-          // CORS may block canvas extraction; live video still plays cleanly
-        });
+          if (!hasManualDirectThumbRef.current) {
+            captureVideoFrameAt(parsedLink.url, mid)
+              .then((res) => {
+                if (cancelled) return;
+                setDirectPosterDataUrl(res.dataUrl);
+                setDirectCanScrub(true);
+              })
+              .catch(() => {
+                if (!cancelled) setDirectCanScrub(false);
+              });
+          }
+        }
+      });
     } else if (parsedLink.mediaType === 'gif') {
-      const probe = new Image();
-      probe.src = parsedLink.url;
-      probe.onload = () => {
-        if (!cancelled && probe.naturalWidth && probe.naturalHeight) {
-          setDirectAspectRatio(probe.naturalWidth / probe.naturalHeight);
-        }
-      };
-
+      setDirectDuration(0);
+      setDirectCanScrub(false);
       captureGifFirstFrame(parsedLink.url)
         .then((res) => {
-          if (cancelled) return;
-          setDirectPosterDataUrl(res.dataUrl);
-          if (res.aspectRatio > 0) setDirectAspectRatio(res.aspectRatio);
+          if (!cancelled) setDirectPosterDataUrl(res.dataUrl);
         })
         .catch(() => {
           if (!cancelled) setDirectPosterDataUrl(parsedLink.url);
@@ -332,7 +419,62 @@ export function InfoModal({
     return () => {
       cancelled = true;
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mediaMode, parsedLink]);
+
+  // Re-capture midpoint thumbnail for direct / Microlink video when startTime/endTime change
+  const activeDirectVideoSource =
+    parsedLink?.kind === 'direct' && parsedLink.mediaType === 'video'
+      ? parsedLink.url
+      : parsedLink?.kind === 'embed' && socialDirectVideoUrl
+        ? socialDirectVideoUrl
+        : null;
+
+  useEffect(() => {
+    if (
+      mediaMode !== 'link' ||
+      !activeDirectVideoSource ||
+      !directCanScrub ||
+      directDuration <= 0
+    ) {
+      return;
+    }
+
+    const effStart =
+      startTime !== undefined ? Math.max(0, Math.min(startTime, directDuration)) : 0;
+    const effEnd =
+      endTime !== undefined
+        ? Math.max(effStart, Math.min(endTime, directDuration))
+        : directDuration;
+    const midpoint = Number(((effStart + effEnd) / 2).toFixed(2));
+
+    if (hasManualDirectThumbRef.current) {
+      if (directThumbTime >= effStart && directThumbTime <= effEnd) {
+        return;
+      }
+    }
+
+    const timer = window.setTimeout(() => {
+      setDirectThumbTime(midpoint);
+      captureVideoFrameAt(activeDirectVideoSource, midpoint)
+        .then((res) => {
+          setDirectPosterDataUrl(res.dataUrl);
+        })
+        .catch(() => {
+          // Ignore CORS errors
+        });
+    }, 140);
+
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    mediaMode,
+    activeDirectVideoSource,
+    directCanScrub,
+    directDuration,
+    startTime,
+    endTime,
+  ]);
 
   const handleSelectUploadFile = async (file: File) => {
     setUploadError(null);
@@ -359,39 +501,37 @@ export function InfoModal({
     setUploadPreviewUrl(objectUrl);
     setUploadPosterDataUrl(null);
     setVideoDuration(0);
-    setThumbTime(0.5);
-    setCrop({ ...DEFAULT_CROP });
-    setTrim({});
+    setThumbTime(0);
+    setStartTime(undefined);
+    setEndTime(undefined);
+    hasManualUploadThumbRef.current = false;
 
     if (kind === 'video') {
       try {
-        const res = await captureVideoFrameAt(file, 0.5);
+        const dur = await probeVideoDuration(file);
+        const midpoint = dur > 0 ? dur / 2 : 0.5;
+        setVideoDuration(dur);
+        setThumbTime(midpoint);
+        const res = await captureVideoFrameAt(file, midpoint);
         setUploadPosterDataUrl(res.dataUrl);
-        setVideoDuration(res.duration);
-        setUploadAspectRatio(res.aspectRatio);
+        if (res.duration > 0 && dur <= 0) {
+          setVideoDuration(res.duration);
+        }
       } catch {
-        setUploadAspectRatio(CARD_ASPECT_RATIO);
+        // Fallback smoothly if frame capture fails
       }
     } else if (kind === 'gif') {
       try {
         const res = await captureGifFirstFrame(file);
         setUploadPosterDataUrl(res.dataUrl);
-        setUploadAspectRatio(res.aspectRatio);
       } catch {
-        setUploadAspectRatio(CARD_ASPECT_RATIO);
+        // Fallback to raw objectUrl at save time if canvas fails
       }
-    } else {
-      const img = new Image();
-      img.src = objectUrl;
-      img.onload = () => {
-        if (img.naturalWidth && img.naturalHeight) {
-          setUploadAspectRatio(img.naturalWidth / img.naturalHeight);
-        }
-      };
     }
   };
 
   const handleUploadThumbScrub = async (seconds: number) => {
+    hasManualUploadThumbRef.current = true;
     setThumbTime(seconds);
     const source = uploadFile ?? resolvedExistingUploadUrl;
     if (!source) return;
@@ -404,13 +544,14 @@ export function InfoModal({
   };
 
   const handleDirectThumbScrub = async (seconds: number) => {
+    hasManualDirectThumbRef.current = true;
     setDirectThumbTime(seconds);
-    if (parsedLink?.kind !== 'direct') return;
+    if (!activeDirectVideoSource) return;
     try {
-      const res = await captureVideoFrameAt(parsedLink.url, seconds);
+      const res = await captureVideoFrameAt(activeDirectVideoSource, seconds);
       setDirectPosterDataUrl(res.dataUrl);
     } catch {
-      // Ignore CORS-blocked canvas capture
+      // Ignore CORS errors
     }
   };
 
@@ -422,9 +563,10 @@ export function InfoModal({
     setUploadPreviewUrl(null);
     setUploadPosterDataUrl(null);
     setVideoDuration(0);
-    setUploadAspectRatio(CARD_ASPECT_RATIO);
-    setCrop({ ...DEFAULT_CROP });
-    setTrim({});
+    setThumbTime(0);
+    setStartTime(undefined);
+    setEndTime(undefined);
+    hasManualUploadThumbRef.current = false;
     setUploadError(null);
     if (uploadInputRef.current) uploadInputRef.current.value = '';
   };
@@ -447,6 +589,14 @@ export function InfoModal({
     setExistingCoverPoster(null);
     setCoverFile(file);
     setCoverPreviewUrl(URL.createObjectURL(file));
+
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        setCoverDataUrl(reader.result);
+      }
+    };
+    reader.readAsDataURL(file);
   };
 
   const handleClearCover = () => {
@@ -454,6 +604,7 @@ export function InfoModal({
     setExistingCoverPoster(null);
     setCoverFile(null);
     setCoverPreviewUrl(null);
+    setCoverDataUrl(null);
     setCoverError(null);
     if (coverInputRef.current) coverInputRef.current.value = '';
   };
@@ -475,15 +626,14 @@ export function InfoModal({
 
   const activeCoverOverrideSrc = coverPreviewUrl ?? resolvedExistingCoverUrl;
 
-  const cleanTrim = (t: MediaTrim): MediaTrim | undefined => {
-    const hasStart = t.start !== undefined && Number.isFinite(t.start) && t.start > 0;
-    const hasEnd = t.end !== undefined && Number.isFinite(t.end) && t.end > 0;
-    if (!hasStart && !hasEnd) return undefined;
-    return {
-      ...(hasStart ? { start: t.start } : {}),
-      ...(hasEnd ? { end: t.end } : {}),
-    };
-  };
+  const normalizeStart =
+    startTime !== undefined && Number.isFinite(startTime) && startTime > 0
+      ? Number(startTime.toFixed(2))
+      : undefined;
+  const normalizeEnd =
+    endTime !== undefined && Number.isFinite(endTime) && endTime > 0
+      ? Number(endTime.toFixed(2))
+      : undefined;
 
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault();
@@ -510,7 +660,6 @@ export function InfoModal({
     }
 
     setIsSubmitting(true);
-    const normalizedTrim = cleanTrim(trim);
 
     try {
       const id = editingItem?.id ?? `edit-${Date.now()}`;
@@ -526,9 +675,8 @@ export function InfoModal({
             media: {
               ...existingUploadMedia,
               poster: uploadPosterDataUrl || existingUploadMedia.poster,
-              aspectRatio: uploadAspectRatio,
-              crop,
-              trim: normalizedTrim,
+              startTime: normalizeStart,
+              endTime: normalizeEnd,
             },
           };
           onSaveEffect(updatedItem, isEditing);
@@ -562,9 +710,8 @@ export function InfoModal({
             key,
             poster,
             fileName: uploadFile.name,
-            aspectRatio: uploadAspectRatio,
-            crop,
-            trim: normalizedTrim,
+            startTime: normalizeStart,
+            endTime: normalizeEnd,
           },
         };
 
@@ -583,6 +730,17 @@ export function InfoModal({
       }
 
       if (parsedLink.kind === 'direct') {
+        let posterValue = directPosterDataUrl || parsedLink.url;
+        if (coverFile) {
+          if (coverDataUrl) {
+            posterValue = coverDataUrl;
+          } else {
+            const coverKey = `idb:${id}-cover-${Date.now()}-${coverFile.name}`;
+            await saveMediaToIdb(coverKey, coverFile);
+            posterValue = coverKey;
+          }
+        }
+
         const savedItem: EffectItem = {
           id,
           section: formattedSection,
@@ -593,11 +751,10 @@ export function InfoModal({
             kind: 'upload',
             type: parsedLink.mediaType,
             key: parsedLink.url,
-            poster: directPosterDataUrl || parsedLink.url,
+            poster: posterValue,
             fileName: parsedLink.url.split('/').pop() || parsedLink.label,
-            aspectRatio: directAspectRatio,
-            crop,
-            trim: normalizedTrim,
+            startTime: normalizeStart,
+            endTime: normalizeEnd,
           },
         };
 
@@ -610,18 +767,24 @@ export function InfoModal({
       let posterUrl = '';
       let coverFileName: string | undefined;
 
-      if (parsedLink.platform === 'youtube') {
-        posterUrl = resolvedYoutubePoster || parsedLink.poster;
-      } else if (coverFile) {
-        const coverKey = `idb:${id}-cover-${Date.now()}-${coverFile.name}`;
-        await saveMediaToIdb(coverKey, coverFile);
-        posterUrl = coverKey;
+      if (coverFile) {
+        if (coverDataUrl) {
+          posterUrl = coverDataUrl;
+        } else {
+          const coverKey = `idb:${id}-cover-${Date.now()}-${coverFile.name}`;
+          await saveMediaToIdb(coverKey, coverFile);
+          posterUrl = coverKey;
+        }
         coverFileName = coverFile.name;
       } else if (existingCoverPoster) {
         posterUrl = existingCoverPoster.poster;
         coverFileName = existingCoverPoster.coverFileName;
-      } else if (oEmbedPoster) {
-        posterUrl = oEmbedPoster;
+      } else if (parsedLink.platform === 'youtube') {
+        posterUrl = resolvedYoutubePoster || parsedLink.poster;
+      } else if (directCanScrub && directPosterDataUrl) {
+        posterUrl = directPosterDataUrl;
+      } else if (socialPoster) {
+        posterUrl = socialPoster;
       }
 
       const savedItem: EffectItem = {
@@ -636,10 +799,10 @@ export function InfoModal({
           url: parsedLink.url,
           embedUrl: parsedLink.embedUrl,
           poster: posterUrl,
+          ...(socialDirectVideoUrl ? { directVideoUrl: socialDirectVideoUrl } : {}),
           coverFileName,
-          aspectRatio: parsedLink.aspectRatio,
-          crop,
-          trim: normalizedTrim,
+          startTime: normalizeStart,
+          endTime: normalizeEnd,
         },
       };
 
@@ -671,12 +834,48 @@ export function InfoModal({
     }
   };
 
-  const embedPreviewPoster =
+  // Determine how the Link preview renders inside TrimFrameEditor
+  const embedHasPlayableVideo =
+    parsedLink?.kind === 'embed' &&
+    parsedLink.platform !== 'youtube' &&
+    Boolean(socialDirectVideoUrl) &&
+    !activeCoverOverrideSrc;
+
+  const embedPreviewThumb =
     parsedLink?.kind === 'embed'
-      ? parsedLink.platform === 'youtube'
-        ? resolvedYoutubePoster || parsedLink.poster
-        : activeCoverOverrideSrc || oEmbedPoster
+      ? activeCoverOverrideSrc ||
+        (parsedLink.platform === 'youtube'
+          ? resolvedYoutubePoster || parsedLink.poster
+          : directCanScrub && directPosterDataUrl
+            ? directPosterDataUrl
+            : socialPoster)
       : null;
+
+  const embedFooterLabel = (() => {
+    if (parsedLink?.kind !== 'embed') return '';
+    if (activeCoverOverrideSrc) {
+      return coverFile?.name || existingCoverPoster?.coverFileName || 'Custom frame';
+    }
+    if (parsedLink.platform === 'youtube') {
+      return 'Clean thumbnail (YouTube)';
+    }
+    if (socialStatus === 'loading') {
+      return `Fetching ${parsedLink.label} media...`;
+    }
+    if (socialDirectVideoUrl) {
+      return `Direct stream (${parsedLink.label})`;
+    }
+    if (socialPoster) {
+      return `Clean cover (${parsedLink.label})`;
+    }
+    return `${parsedLink.label} cover unavailable`;
+  })();
+
+  const showCustomFrameUploader =
+    parsedLink?.kind === 'embed' ||
+    (parsedLink?.kind === 'direct' &&
+      parsedLink.mediaType === 'video' &&
+      !directCanScrub);
 
   return (
     <motion.div
@@ -801,10 +1000,10 @@ export function InfoModal({
               />
             </div>
 
-            {/* 5. Media area with Upload | Link segmented control */}
+            {/* 5. Media & Trim area with Upload | Link segmented control */}
             <div className="pt-1">
               <div className="flex items-center justify-between mb-2">
-                <span className="text-[12px] text-[#8A8A8A]">Media &amp; Crop</span>
+                <span className="text-[12px] text-[#8A8A8A]">Media &amp; Trim</span>
                 <div
                   role="tablist"
                   aria-label="Media source"
@@ -890,19 +1089,21 @@ export function InfoModal({
                       </p>
                     </div>
                   ) : (
-                    <CropFrameEditor
+                    <TrimFrameEditor
                       mediaKind={activeUploadPreviewType ?? 'image'}
                       previewSrc={activeUploadPreviewSrc}
-                      aspectRatio={uploadAspectRatio}
-                      crop={crop}
-                      onCropChange={setCrop}
-                      trim={trim}
-                      onTrimChange={setTrim}
+                      startTime={startTime}
+                      endTime={endTime}
+                      onTrimChange={(nextStart, nextEnd) => {
+                        setStartTime(nextStart);
+                        setEndTime(nextEnd);
+                      }}
                       showTrimControls={activeUploadPreviewType === 'video'}
                       videoDuration={videoDuration}
                       thumbTime={thumbTime}
                       onThumbTimeChange={(sec) => void handleUploadThumbScrub(sec)}
                       capturedThumbPreview={uploadPosterDataUrl}
+                      canScrubFrames={activeUploadPreviewType === 'video'}
                       footerLabel={activeUploadFileName}
                       onRemove={handleClearUpload}
                     />
@@ -924,7 +1125,14 @@ export function InfoModal({
                         onChange={(e) => {
                           setLinkInput(e.target.value);
                           setFormError(null);
-                          setCrop({ ...DEFAULT_CROP });
+                          setStartTime(undefined);
+                          setEndTime(undefined);
+                          setSocialPoster(null);
+                          setSocialDirectVideoUrl(null);
+                          setDirectPosterDataUrl(null);
+                          setDirectDuration(0);
+                          setDirectCanScrub(false);
+                          hasManualDirectThumbRef.current = false;
                         }}
                         placeholder="YouTube, TikTok, Instagram, or .gif / .mp4 URL"
                         aria-label="Paste a YouTube, TikTok, Instagram, or direct media link"
@@ -944,99 +1152,99 @@ export function InfoModal({
                     )}
                   </div>
 
-                  {/* Direct GIF / MP4 / WebM URL preview & crop */}
+                  {/* Direct GIF / MP4 / WebM URL preview & trim */}
                   {parsedLink?.kind === 'direct' && (
-                    <CropFrameEditor
+                    <TrimFrameEditor
                       mediaKind={parsedLink.mediaType}
-                      previewSrc={parsedLink.url}
-                      aspectRatio={directAspectRatio}
-                      crop={crop}
-                      onCropChange={setCrop}
-                      trim={trim}
-                      onTrimChange={setTrim}
+                      previewSrc={
+                        parsedLink.mediaType === 'video'
+                          ? parsedLink.url
+                          : activeCoverOverrideSrc || parsedLink.url
+                      }
+                      startTime={startTime}
+                      endTime={endTime}
+                      onTrimChange={(nextStart, nextEnd) => {
+                        setStartTime(nextStart);
+                        setEndTime(nextEnd);
+                      }}
                       showTrimControls={parsedLink.mediaType === 'video'}
                       videoDuration={directDuration}
                       thumbTime={directThumbTime}
                       onThumbTimeChange={(sec) => void handleDirectThumbScrub(sec)}
                       capturedThumbPreview={directPosterDataUrl}
+                      canScrubFrames={directCanScrub}
                       footerLabel={parsedLink.label}
                     />
                   )}
 
-                  {/* YouTube, TikTok, Instagram embed preview & crop */}
+                  {/* YouTube, TikTok, Instagram clean media preview & trim */}
                   {parsedLink?.kind === 'embed' && (
-                    <div className="space-y-2.5">
-                      <CropFrameEditor
-                        mediaKind="embed"
-                        previewSrc={embedPreviewPoster}
-                        fallbackPosterSrc={parsedLink.fallbackPoster ?? null}
-                        embedUrl={buildEmbedUrl(
-                          parsedLink.platform,
-                          parsedLink.embedUrl,
-                          trim,
-                          false
-                        )}
-                        aspectRatio={parsedLink.aspectRatio}
-                        crop={crop}
-                        onCropChange={setCrop}
-                        trim={trim}
-                        onTrimChange={setTrim}
-                        showTrimControls={parsedLink.platform === 'youtube'}
-                        footerLabel={
-                          parsedLink.platform === 'youtube'
-                            ? 'Auto-thumbnail (YouTube)'
-                            : activeCoverOverrideSrc
-                              ? coverFile?.name ||
-                                existingCoverPoster?.coverFileName ||
-                                'Custom cover'
-                              : oEmbedStatus === 'loading'
-                                ? 'Fetching thumbnail...'
-                                : oEmbedStatus === 'fetched'
-                                  ? `Auto-thumbnail (${parsedLink.label})`
-                                  : `Live ${parsedLink.label} embed`
-                        }
-                        onPosterResolved={(url) => setResolvedYoutubePoster(url)}
-                      />
+                    <TrimFrameEditor
+                      mediaKind={embedHasPlayableVideo ? 'video' : 'embed-thumb'}
+                      previewSrc={
+                        embedHasPlayableVideo
+                          ? socialDirectVideoUrl
+                          : embedPreviewThumb
+                      }
+                      fallbackPosterSrc={parsedLink.fallbackPoster ?? null}
+                      platformLabel={parsedLink.label}
+                      startTime={startTime}
+                      endTime={endTime}
+                      onTrimChange={(nextStart, nextEnd) => {
+                        setStartTime(nextStart);
+                        setEndTime(nextEnd);
+                      }}
+                      showTrimControls={
+                        parsedLink.platform === 'youtube' ||
+                        Boolean(socialDirectVideoUrl)
+                      }
+                      videoDuration={directDuration}
+                      thumbTime={directThumbTime}
+                      onThumbTimeChange={(sec) => void handleDirectThumbScrub(sec)}
+                      capturedThumbPreview={directPosterDataUrl}
+                      canScrubFrames={embedHasPlayableVideo && directCanScrub}
+                      footerLabel={embedFooterLabel}
+                      onPosterResolved={(url) => setResolvedYoutubePoster(url)}
+                    />
+                  )}
 
-                      {/* Optional cover image override for TikTok / Instagram */}
-                      {parsedLink.platform !== 'youtube' && (
-                        <div>
-                          <input
-                            ref={coverInputRef}
-                            type="file"
-                            accept=".png,.jpg,.jpeg,.webp,.gif,image/png,image/jpeg,image/webp,image/gif"
-                            onChange={(e) => {
-                              const file = e.target.files?.[0];
-                              if (file) handleSelectCoverFile(file);
-                            }}
-                            className="sr-only"
-                          />
-                          <div className="flex items-center justify-between gap-2 text-[12px]">
-                            <button
-                              type="button"
-                              onClick={() => coverInputRef.current?.click()}
-                              className="text-[#8A8A8A] hover:text-[#F2F2F2] transition-colors cursor-pointer"
-                            >
-                              {activeCoverOverrideSrc
-                                ? 'Replace cover image'
-                                : 'Override cover image (optional)'}
-                            </button>
-                            {activeCoverOverrideSrc && (
-                              <button
-                                type="button"
-                                onClick={handleClearCover}
-                                className="text-[#8A8A8A] hover:text-[#F2F2F2] transition-colors cursor-pointer"
-                              >
-                                Clear cover
-                              </button>
-                            )}
-                          </div>
-                          {coverError && (
-                            <p role="alert" className="mt-1 text-[12px] text-[#E57373]">
-                              {coverError}
-                            </p>
-                          )}
-                        </div>
+                  {/* Clean custom frame upload fallback for social/CORS-blocked links */}
+                  {showCustomFrameUploader && (
+                    <div>
+                      <input
+                        ref={coverInputRef}
+                        type="file"
+                        accept=".png,.jpg,.jpeg,.webp,.gif,image/png,image/jpeg,image/webp,image/gif"
+                        onChange={(e) => {
+                          const file = e.target.files?.[0];
+                          if (file) handleSelectCoverFile(file);
+                        }}
+                        className="sr-only"
+                      />
+                      <div className="flex items-center justify-between gap-2 text-[12px]">
+                        <button
+                          type="button"
+                          onClick={() => coverInputRef.current?.click()}
+                          className="text-[#8A8A8A] hover:text-[#F2F2F2] transition-colors cursor-pointer"
+                        >
+                          {activeCoverOverrideSrc
+                            ? 'Replace custom frame'
+                            : 'Upload custom frame'}
+                        </button>
+                        {activeCoverOverrideSrc && (
+                          <button
+                            type="button"
+                            onClick={handleClearCover}
+                            className="text-[#8A8A8A] hover:text-[#F2F2F2] transition-colors cursor-pointer"
+                          >
+                            Clear frame
+                          </button>
+                        )}
+                      </div>
+                      {coverError && (
+                        <p role="alert" className="mt-1 text-[12px] text-[#E57373]">
+                          {coverError}
+                        </p>
                       )}
                     </div>
                   )}
