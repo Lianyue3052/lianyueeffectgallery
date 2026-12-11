@@ -1,0 +1,6 @@
+{
+  "name": "Edit Gallery",
+  "description": "A curated minimalist archive of video editing effects, motion graphics, flow transitions, and visual styles.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
