@@ -18,16 +18,12 @@ import Lenis from 'lenis';
 import { EFFECTS_DATA, SECTIONS } from './data.js';
 import type { EffectItem, SectionName } from './types';
 import {
-  deleteEffectInSupabase,
-  EFFECTS_TABLE,
-  fetchEffectsFromSupabase,
-  insertEffectInSupabase,
-  isSupabaseConfigured,
-  rowToEffectItem,
-  supabase,
-  updateEffectInSupabase,
-  type SupabaseEffectRow,
-} from './lib/supabase';
+  addEffectToFirestore,
+  deleteEffectFromFirestore,
+  isFirebaseConfigured,
+  subscribeToEffectsCollection,
+  updateEffectInFirestore,
+} from './lib/firebase';
 import { toTitleCase } from './lib/mediaUtils';
 import { Header } from './components/Header';
 import { Hero } from './components/Hero';
@@ -51,9 +47,10 @@ export default function App() {
   const lenisRef = useRef<Lenis | null>(null);
 
   const [items, setItems] = useState<EffectItem[]>(() =>
-    isSupabaseConfigured ? [] : getStarterItems()
+    isFirebaseConfigured ? [] : getStarterItems()
   );
-  const [isInitialLoaded, setIsInitialLoaded] = useState(!isSupabaseConfigured);
+  const [isInitialLoaded, setIsInitialLoaded] = useState(!isFirebaseConfigured);
+  const [isUsingFallback, setIsUsingFallback] = useState(!isFirebaseConfigured);
   const [activeSection, setActiveSection] = useState<SectionName>(SECTIONS[0]);
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [selectedEffect, setSelectedEffect] = useState<EffectItem | null>(null);
@@ -64,71 +61,37 @@ export default function App() {
 
   const isAnyModalOpen = Boolean(selectedEffect || infoModal);
 
-  // Fetch initial cards from Supabase `effects` table & subscribe to Realtime postgres_changes
+  // Subscribe to Firestore `effects` collection ordered by createdAt descending
   useEffect(() => {
-    if (!isSupabaseConfigured || !supabase) {
+    if (!isFirebaseConfigured) {
       setItems(getStarterItems());
+      setIsUsingFallback(true);
       setIsInitialLoaded(true);
       return;
     }
 
-    let cancelled = false;
-
-    fetchEffectsFromSupabase()
-      .then((rows) => {
-        if (cancelled) return;
-        setItems(rows);
-        if (rows[0]?.section) {
-          setActiveSection(rows[0].section);
-        }
+    const unsubscribe = subscribeToEffectsCollection(
+      (liveItems) => {
+        setItems(liveItems);
+        setIsUsingFallback(false);
         setIsInitialLoaded(true);
-      })
-      .catch(() => {
-        if (cancelled) return;
-        // Graceful fallback to starter cards if Supabase table is unreachable
+        setSelectedEffect((prev) =>
+          prev ? (liveItems.find((i) => i.id === prev.id) ?? null) : null
+        );
+        setEditingItem((prev) =>
+          prev ? (liveItems.find((i) => i.id === prev.id) ?? null) : null
+        );
+      },
+      () => {
+        // Graceful fallback to starter cards if Firestore rules or connection block reads
         setItems(getStarterItems());
+        setIsUsingFallback(true);
         setIsInitialLoaded(true);
-      });
-
-    const channel = supabase
-      .channel('public:effects')
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: EFFECTS_TABLE },
-        (payload) => {
-          if (payload.eventType === 'INSERT' && payload.new) {
-            const incoming = rowToEffectItem(payload.new as SupabaseEffectRow);
-            setItems((prev) => [
-              incoming,
-              ...prev.filter((item) => item.id !== incoming.id),
-            ]);
-          } else if (payload.eventType === 'UPDATE' && payload.new) {
-            const updated = rowToEffectItem(payload.new as SupabaseEffectRow);
-            setItems((prev) =>
-              prev.map((item) => (item.id === updated.id ? updated : item))
-            );
-            setSelectedEffect((prev) =>
-              prev?.id === updated.id ? updated : prev
-            );
-            setEditingItem((prev) =>
-              prev?.id === updated.id ? updated : prev
-            );
-          } else if (payload.eventType === 'DELETE' && payload.old) {
-            const deletedId = (payload.old as { id?: string }).id;
-            if (!deletedId) return;
-            setItems((prev) => prev.filter((item) => item.id !== deletedId));
-            setSelectedEffect((prev) =>
-              prev?.id === deletedId ? null : prev
-            );
-            setEditingItem((prev) => (prev?.id === deletedId ? null : prev));
-          }
-        }
-      )
-      .subscribe();
+      }
+    );
 
     return () => {
-      cancelled = true;
-      void supabase?.removeChannel(channel);
+      unsubscribe();
     };
   }, []);
 
@@ -209,6 +172,7 @@ export default function App() {
     [items, activeSection]
   );
 
+  // Search across title, editor/creator, effects, and tools/equipment
   const filteredItems = useMemo(() => {
     const query = searchQuery.trim().toLowerCase();
     if (!query) return sectionItems;
@@ -216,7 +180,14 @@ export default function App() {
     return sectionItems.filter(
       (item) =>
         item.title.toLowerCase().includes(query) ||
-        item.effects.some((eff) => eff.toLowerCase().includes(query))
+        (item.editorCreator?.toLowerCase().includes(query) ?? false) ||
+        item.effects.some((eff) => eff.toLowerCase().includes(query)) ||
+        (item.toolsEquipment?.some(
+          (t) =>
+            t.tool.toLowerCase().includes(query) ||
+            t.details.toLowerCase().includes(query)
+        ) ??
+          false)
     );
   }, [sectionItems, searchQuery]);
 
@@ -246,26 +217,18 @@ export default function App() {
     savedItem: EffectItem,
     isEditing: boolean
   ) => {
-    if (isSupabaseConfigured) {
+    if (isFirebaseConfigured && !isUsingFallback) {
       if (isEditing) {
-        const updated = await updateEffectInSupabase(savedItem);
-        setItems((prev) =>
-          prev.map((item) => (item.id === updated.id ? updated : item))
-        );
-        setActiveSection(updated.section);
+        await updateEffectInFirestore(savedItem);
       } else {
-        const inserted = await insertEffectInSupabase(savedItem);
-        setItems((prev) => [
-          inserted,
-          ...prev.filter((item) => item.id !== inserted.id),
-        ]);
-        setActiveSection(inserted.section);
+        await addEffectToFirestore(savedItem);
       }
+      setActiveSection(savedItem.section);
       setSearchQuery('');
       return;
     }
 
-    // Local fallback when Supabase env vars are not set
+    // Local fallback when VITE_FIREBASE_API_KEY is missing
     if (isEditing) {
       setItems((prev) =>
         prev.map((item) => (item.id === savedItem.id ? savedItem : item))
@@ -277,14 +240,19 @@ export default function App() {
     setSearchQuery('');
   };
 
-  const handleDeleteEffect = useCallback(async (id: string) => {
-    if (isSupabaseConfigured) {
-      await deleteEffectInSupabase(id);
-    }
-    setItems((prev) => prev.filter((item) => item.id !== id));
-    setSelectedEffect((prev) => (prev?.id === id ? null : prev));
-    setEditingItem((prev) => (prev?.id === id ? null : prev));
-  }, []);
+  const handleDeleteEffect = useCallback(
+    async (id: string) => {
+      if (isFirebaseConfigured && !isUsingFallback) {
+        await deleteEffectFromFirestore(id);
+        return;
+      }
+
+      setItems((prev) => prev.filter((item) => item.id !== id));
+      setSelectedEffect((prev) => (prev?.id === id ? null : prev));
+      setEditingItem((prev) => (prev?.id === id ? null : prev));
+    },
+    [isUsingFallback]
+  );
 
   const handleOpenCreateModal = useCallback(() => {
     setEditingItem(null);

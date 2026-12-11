@@ -7,11 +7,12 @@ import {
   type FormEvent,
 } from 'react';
 import { motion, useReducedMotion } from 'motion/react';
-import { Check, Copy, Upload, X } from 'lucide-react';
+import { Check, Copy, Plus, Upload, X } from 'lucide-react';
 import type {
   EffectItem,
   EffectMedia,
   SectionName,
+  ToolEquipment,
   UploadMediaType,
 } from '../types';
 import {
@@ -25,14 +26,15 @@ import {
   MAX_UPLOAD_BYTES,
   parseMediaLink,
   probeVideoDuration,
+  toCommaTitleCase,
   toLiveTitleCase,
   toTitleCase,
   useResolvedMediaUrl,
 } from '../lib/mediaUtils';
 import {
-  isSupabaseConfigured,
-  uploadMediaToSupabaseStorage,
-} from '../lib/supabase';
+  isFirebaseConfigured,
+  uploadMediaToFirebaseStorage,
+} from '../lib/firebase';
 import { TrimFrameEditor } from './TrimFrameEditor';
 
 interface InfoModalProps {
@@ -57,12 +59,25 @@ export function InfoModal({
   const shouldReduceMotion = useReducedMotion();
   const isEditing = mode === 'submit' && Boolean(editingItem);
 
-  const [title, setTitle] = useState(() => editingItem?.title ?? '');
+  const [title, setTitle] = useState(() =>
+    editingItem?.title ? toTitleCase(editingItem.title) : ''
+  );
+  const [editorCreator, setEditorCreator] = useState(
+    () => editingItem?.editorCreator ?? ''
+  );
   const [section, setSection] = useState<string>(() =>
     toTitleCase(editingItem?.section ?? defaultSection)
   );
-  const [effectsRaw, setEffectsRaw] = useState(
-    () => editingItem?.effects.join(', ') ?? ''
+  const [effectsRaw, setEffectsRaw] = useState(() =>
+    editingItem?.effects ? toCommaTitleCase(editingItem.effects.join(', ')) : ''
+  );
+  const [toolsEquipment, setToolsEquipment] = useState<ToolEquipment[]>(() =>
+    editingItem?.toolsEquipment
+      ? editingItem.toolsEquipment.map((row) => ({
+          tool: toTitleCase(row.tool),
+          details: toTitleCase(row.details),
+        }))
+      : []
   );
   const [description, setDescription] = useState(
     () => editingItem?.description ?? ''
@@ -639,16 +654,41 @@ export function InfoModal({
       ? Number(endTime.toFixed(2))
       : undefined;
 
+  const handleAddToolRow = () => {
+    setToolsEquipment((prev) => [...prev, { tool: '', details: '' }]);
+  };
+
+  const handleUpdateToolRow = (
+    index: number,
+    field: keyof ToolEquipment,
+    value: string
+  ) => {
+    setToolsEquipment((prev) =>
+      prev.map((row, idx) => (idx === index ? { ...row, [field]: value } : row))
+    );
+  };
+
+  const handleRemoveToolRow = (index: number) => {
+    setToolsEquipment((prev) => prev.filter((_, idx) => idx !== index));
+  };
+
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault();
     setFormError(null);
 
-    const trimmedTitle = title.trim();
+    const trimmedTitle = toTitleCase(title);
+    const trimmedCreator = editorCreator.trim();
     const formattedSection = toTitleCase(section) || toTitleCase(defaultSection);
     const parsedEffects = effectsRaw
       .split(',')
-      .map((s) => s.trim())
+      .map((s) => toTitleCase(s))
       .filter(Boolean);
+    const cleanedTools = toolsEquipment
+      .map((row) => ({
+        tool: toTitleCase(row.tool),
+        details: toTitleCase(row.details),
+      }))
+      .filter((row) => row.tool || row.details);
 
     if (!trimmedTitle) {
       setFormError('Edit title is required.');
@@ -672,14 +712,20 @@ export function InfoModal({
           ? crypto.randomUUID()
           : `edit-${Date.now()}`);
 
+      const sharedMetadata = {
+        section: formattedSection,
+        title: trimmedTitle,
+        editorCreator: trimmedCreator || undefined,
+        effects: parsedEffects,
+        toolsEquipment: cleanedTools.length > 0 ? cleanedTools : undefined,
+        description: description.trim(),
+      };
+
       if (mediaMode === 'upload') {
         if (!uploadFile && existingUploadMedia) {
           const updatedItem: EffectItem = {
             id,
-            section: formattedSection,
-            title: trimmedTitle,
-            effects: parsedEffects,
-            description: description.trim(),
+            ...sharedMetadata,
             media: {
               ...existingUploadMedia,
               poster: uploadPosterDataUrl || existingUploadMedia.poster,
@@ -698,8 +744,8 @@ export function InfoModal({
           return;
         }
 
-        const mediaUrl = isSupabaseConfigured
-          ? await uploadMediaToSupabaseStorage(uploadFile)
+        const mediaUrl = isFirebaseConfigured
+          ? await uploadMediaToFirebaseStorage(uploadFile)
           : URL.createObjectURL(uploadFile);
 
         const poster =
@@ -709,10 +755,7 @@ export function InfoModal({
 
         const savedItem: EffectItem = {
           id,
-          section: formattedSection,
-          title: trimmedTitle,
-          effects: parsedEffects,
-          description: description.trim(),
+          ...sharedMetadata,
           media: {
             kind: 'upload',
             type: uploadType,
@@ -743,17 +786,14 @@ export function InfoModal({
         if (coverFile) {
           if (coverDataUrl) {
             posterValue = coverDataUrl;
-          } else if (isSupabaseConfigured) {
-            posterValue = await uploadMediaToSupabaseStorage(coverFile);
+          } else if (isFirebaseConfigured) {
+            posterValue = await uploadMediaToFirebaseStorage(coverFile);
           }
         }
 
         const savedItem: EffectItem = {
           id,
-          section: formattedSection,
-          title: trimmedTitle,
-          effects: parsedEffects,
-          description: description.trim(),
+          ...sharedMetadata,
           media: {
             kind: 'upload',
             type: parsedLink.mediaType,
@@ -777,8 +817,8 @@ export function InfoModal({
       if (coverFile) {
         if (coverDataUrl) {
           posterUrl = coverDataUrl;
-        } else if (isSupabaseConfigured) {
-          posterUrl = await uploadMediaToSupabaseStorage(coverFile);
+        } else if (isFirebaseConfigured) {
+          posterUrl = await uploadMediaToFirebaseStorage(coverFile);
         }
         coverFileName = coverFile.name;
       } else if (existingCoverPoster) {
@@ -794,10 +834,7 @@ export function InfoModal({
 
       const savedItem: EffectItem = {
         id,
-        section: formattedSection,
-        title: trimmedTitle,
-        effects: parsedEffects,
-        description: description.trim(),
+        ...sharedMetadata,
         media: {
           kind: 'embed',
           platform: parsedLink.platform,
@@ -945,7 +982,7 @@ export function InfoModal({
           </div>
         ) : (
           <form onSubmit={handleSubmit} className="mt-5 space-y-4 text-[13px]">
-            {/* 1. Edit title (required) */}
+            {/* 1. Edit title (required, smart Title Case) */}
             <div>
               <label htmlFor="submit-title" className="block text-[12px] text-[#8A8A8A] mb-1.5">
                 Edit title <span className="text-[#5C5C5C]">*</span>
@@ -955,13 +992,29 @@ export function InfoModal({
                 type="text"
                 required
                 value={title}
-                onChange={(e) => setTitle(e.target.value)}
+                onChange={(e) => setTitle(toLiveTitleCase(e.target.value))}
+                onBlur={() => setTitle((prev) => toTitleCase(prev))}
                 placeholder="Anamorphic Whip Cut"
                 className="w-full h-10 px-3 rounded-[4px] border border-[#1C1C1C] bg-[#0B0B0B] text-[#F2F2F2] placeholder:text-[#5C5C5C] focus:border-[#3A3A3A] focus:outline-none"
               />
             </div>
 
-            {/* 2. Section (Title Case text input) */}
+            {/* 2. Editor / Creator (exact casing preserved) */}
+            <div>
+              <label htmlFor="submit-creator" className="block text-[12px] text-[#8A8A8A] mb-1.5">
+                Editor / Creator
+              </label>
+              <input
+                id="submit-creator"
+                type="text"
+                value={editorCreator}
+                onChange={(e) => setEditorCreator(e.target.value)}
+                placeholder="e.g., @kiuzr or Creator Name"
+                className="w-full h-10 px-3 rounded-[4px] border border-[#1C1C1C] bg-[#0B0B0B] text-[#F2F2F2] placeholder:text-[#5C5C5C] focus:border-[#3A3A3A] focus:outline-none"
+              />
+            </div>
+
+            {/* 3. Section (smart Title Case) */}
             <div>
               <label htmlFor="submit-section" className="block text-[12px] text-[#8A8A8A] mb-1.5">
                 Section <span className="text-[#5C5C5C]">*</span>
@@ -978,7 +1031,7 @@ export function InfoModal({
               />
             </div>
 
-            {/* 3. Effects used (comma separated, required) */}
+            {/* 4. Effects used (comma separated, required, smart Title Case) */}
             <div>
               <label htmlFor="submit-effects" className="block text-[12px] text-[#8A8A8A] mb-1.5">
                 Effects used (comma separated) <span className="text-[#5C5C5C]">*</span>
@@ -988,13 +1041,89 @@ export function InfoModal({
                 type="text"
                 required
                 value={effectsRaw}
-                onChange={(e) => setEffectsRaw(e.target.value)}
+                onChange={(e) => setEffectsRaw(toLiveTitleCase(e.target.value))}
+                onBlur={() => setEffectsRaw((prev) => toCommaTitleCase(prev))}
                 placeholder="S_Shake, Twixtor, RSMB"
                 className="w-full h-10 px-3 rounded-[4px] border border-[#1C1C1C] bg-[#0B0B0B] text-[#F2F2F2] placeholder:text-[#5C5C5C] focus:border-[#3A3A3A] focus:outline-none"
               />
             </div>
 
-            {/* 4. Description */}
+            {/* 5. Tools / Equipment used builder (no dropdowns, smart Title Case) */}
+            <div>
+              <div className="flex items-center justify-between gap-2 mb-1.5">
+                <span className="text-[12px] text-[#8A8A8A]">
+                  Tools / Equipment used
+                </span>
+                <button
+                  type="button"
+                  onClick={handleAddToolRow}
+                  className="inline-flex items-center gap-1 text-[12px] text-[#F2F2F2] hover:opacity-80 transition-opacity cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Add tool / equipment</span>
+                </button>
+              </div>
+
+              {toolsEquipment.length > 0 && (
+                <div className="space-y-2">
+                  {toolsEquipment.map((row, index) => (
+                    <div
+                      key={index}
+                      className="flex items-center gap-2 rounded-[4px] border border-[#1C1C1C] bg-[#0B0B0B] p-2"
+                    >
+                      <input
+                        type="text"
+                        aria-label={`Tool / Equipment ${index + 1}`}
+                        value={row.tool}
+                        onChange={(e) =>
+                          handleUpdateToolRow(
+                            index,
+                            'tool',
+                            toLiveTitleCase(e.target.value)
+                          )
+                        }
+                        onBlur={() =>
+                          handleUpdateToolRow(index, 'tool', toTitleCase(row.tool))
+                        }
+                        placeholder="e.g., After Effects, Camera, Blender"
+                        className="w-[42%] min-w-0 h-8 px-2.5 rounded-[4px] border border-[#1C1C1C] bg-[#070707] text-[12px] text-[#F2F2F2] placeholder:text-[#5C5C5C] focus:border-[#3A3A3A] focus:outline-none"
+                      />
+                      <input
+                        type="text"
+                        aria-label={`Specific details ${index + 1}`}
+                        value={row.details}
+                        onChange={(e) =>
+                          handleUpdateToolRow(
+                            index,
+                            'details',
+                            toLiveTitleCase(e.target.value)
+                          )
+                        }
+                        onBlur={() =>
+                          handleUpdateToolRow(
+                            index,
+                            'details',
+                            toTitleCase(row.details)
+                          )
+                        }
+                        placeholder="e.g., Sapphire Plugin, Sony FX3 24mm, RSMB"
+                        className="flex-1 min-w-0 h-8 px-2.5 rounded-[4px] border border-[#1C1C1C] bg-[#070707] text-[12px] text-[#F2F2F2] placeholder:text-[#5C5C5C] focus:border-[#3A3A3A] focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveToolRow(index)}
+                        aria-label={`Remove tool row ${index + 1}`}
+                        className="w-7 h-8 flex items-center justify-center text-[#8A8A8A] hover:text-[#F2F2F2] transition-colors shrink-0 cursor-pointer"
+                      >
+                        <X className="w-3.5 h-3.5" aria-hidden="true" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* 6. Description (no auto Title Case) */}
             <div>
               <label htmlFor="submit-desc" className="block text-[12px] text-[#8A8A8A] mb-1.5">
                 Description

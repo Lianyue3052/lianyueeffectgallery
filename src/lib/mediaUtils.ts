@@ -505,20 +505,106 @@ export function getPlatformLabel(platform: EmbedPlatform): string {
   return 'Instagram';
 }
 
+const UPPERCASE_ACRONYMS = new Set([
+  'RSMB',
+  '3D',
+  '2D',
+  '4K',
+  '8K',
+  'FX3',
+  'FX6',
+  'FX9',
+  'VHS',
+  'CRT',
+  'HUD',
+  'RGB',
+  'LUT',
+  'HDR',
+  'VFX',
+  'CGI',
+  'CC',
+  'BCC',
+  'AE',
+  'PR',
+  'C4D',
+  'RAW',
+  'LOG',
+  'SLOG3',
+  'FPS',
+  'AI',
+  'UI',
+  'UX',
+  'ND',
+  'ARRI',
+  'RED',
+  'BMPCC',
+  'A7S',
+  'A7SIII',
+  'DOF',
+  'SFX',
+  'ISO',
+]);
+
+function formatSmartSegment(seg: string): string {
+  if (!seg) return '';
+
+  const upper = seg.toUpperCase();
+  if (UPPERCASE_ACRONYMS.has(upper)) {
+    return upper;
+  }
+
+  const unitMatch = seg.match(/^(\d+)(mm|fps|hz|bit)$/i);
+  if (unitMatch) {
+    return `${unitMatch[1]}${unitMatch[2].toLowerCase()}`;
+  }
+
+  if (/^(?=.*\d)(?=.*[a-zA-Z])[a-zA-Z0-9]{2,8}$/.test(seg)) {
+    return upper;
+  }
+
+  if (
+    seg.length >= 2 &&
+    seg.length <= 5 &&
+    seg === upper &&
+    /[A-Z]/.test(seg)
+  ) {
+    return seg;
+  }
+
+  return seg.charAt(0).toUpperCase() + seg.slice(1).toLowerCase();
+}
+
+function formatSmartWord(word: string): string {
+  if (!word) return '';
+  if (word.includes('_')) {
+    return word.split('_').map(formatSmartSegment).join('_');
+  }
+  if (word.includes('-')) {
+    return word.split('-').map(formatSmartSegment).join('-');
+  }
+  return formatSmartSegment(word);
+}
+
 export function toTitleCase(input: string): string {
   return input
     .trim()
     .replace(/\s+/g, ' ')
     .split(' ')
     .filter(Boolean)
-    .map((word) => word.charAt(0).toUpperCase() + word.slice(1).toLowerCase())
+    .map(formatSmartWord)
     .join(' ');
 }
 
+export function toCommaTitleCase(input: string): string {
+  return input
+    .split(',')
+    .map((part) => toTitleCase(part))
+    .filter(Boolean)
+    .join(', ');
+}
+
 export function toLiveTitleCase(input: string): string {
-  return input.replace(/(^|\s+)(\S)/g, (_, space: string, ch: string) => {
-    return space + ch.toUpperCase();
-  });
+  return input.replace(/[^\s,]+/g, (word) => formatSmartWord(word));
 }
 
 export function formatItemsForJsonExport(items: EffectItem[]): string {
@@ -534,7 +620,11 @@ export function formatItemsForJsonExport(items: EffectItem[]): string {
         id: item.id,
         section: item.section,
         title: item.title,
+        ...(item.editorCreator ? { editorCreator: item.editorCreator } : {}),
         effects: item.effects,
+        ...(item.toolsEquipment?.length
+          ? { toolsEquipment: item.toolsEquipment }
+          : {}),
         description: item.description,
         media: {
           kind: 'upload',
@@ -561,7 +651,11 @@ export function formatItemsForJsonExport(items: EffectItem[]): string {
       id: item.id,
       section: item.section,
       title: item.title,
+      ...(item.editorCreator ? { editorCreator: item.editorCreator } : {}),
       effects: item.effects,
+      ...(item.toolsEquipment?.length
+        ? { toolsEquipment: item.toolsEquipment }
+        : {}),
       description: item.description,
       media: {
         kind: 'embed',

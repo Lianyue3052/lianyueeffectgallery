@@ -4,6 +4,11 @@ export type UploadMediaType = 'image' | 'gif' | 'video';
 
 export type EmbedPlatform = 'youtube' | 'tiktok' | 'instagram';
 
+export interface ToolEquipment {
+  tool: string;
+  details: string;
+}
+
 export type EffectMedia =
   | {
       kind: 'upload';
@@ -31,6 +36,8 @@ export interface EffectItem {
   section: SectionName;
   title: string;
   effects: string[];
+  editorCreator?: string;
+  toolsEquipment?: ToolEquipment[];
   description: string;
   media: EffectMedia;
   createdAt?: string;

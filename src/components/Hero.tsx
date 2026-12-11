@@ -72,8 +72,8 @@ export function Hero({
             type="text"
             value={searchQuery}
             onChange={(e) => onSearchChange(e.target.value)}
-            placeholder="Search effects or titles"
-            aria-label="Search effects or titles"
+            placeholder="Search effects, creators, or tools"
+            aria-label="Search effects, creators, or tools"
             className="w-full bg-transparent text-[13px] text-[#F2F2F2] placeholder:text-[#8A8A8A] focus:outline-none"
           />
 

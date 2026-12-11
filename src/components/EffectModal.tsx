@@ -287,6 +287,11 @@ export function EffectModal({ item, onClose }: EffectModalProps) {
                 >
                   {item.title}
                 </h2>
+                {item.editorCreator && (
+                  <p className="mt-1 text-[13px] text-[#F2F2F2]">
+                    {item.editorCreator}
+                  </p>
+                )}
                 <p className="mt-1 text-[13px] text-[#8A8A8A]">
                   {item.section}
                   {primaryEffect ? ` · ${primaryEffect}` : ''}
@@ -329,6 +334,29 @@ export function EffectModal({ item, onClose }: EffectModalProps) {
                 ))}
               </ul>
             </div>
+
+            {item.toolsEquipment && item.toolsEquipment.length > 0 && (
+              <div className="mt-6">
+                <p className="text-[12px] text-[#8A8A8A]">Tools &amp; Equipment</p>
+                <ul className="mt-1.5 space-y-1.5 text-[13px]">
+                  {item.toolsEquipment.map((entry, idx) => (
+                    <li
+                      key={`${entry.tool}-${entry.details}-${idx}`}
+                      className="flex flex-wrap items-baseline gap-x-2 leading-[1.5]"
+                    >
+                      {entry.tool && (
+                        <span className="text-[#F2F2F2] font-medium">
+                          {entry.tool}
+                        </span>
+                      )}
+                      {entry.details && (
+                        <span className="text-[#8A8A8A]">{entry.details}</span>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
           </div>
 
           <div className="mt-8 pt-5 border-t border-[#1C1C1C]">
